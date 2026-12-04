@@ -43,7 +43,7 @@ jobs:
             echo "code_changed=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          if ! changed_files=$(git diff --name-only "${BASE_SHA}...HEAD" 2>/dev/null); then
+          if ! changed_files=$(git -c core.quotePath=false diff --name-only "${BASE_SHA}...HEAD" 2>/dev/null); then
             echo "code_changed=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
@@ -54,7 +54,7 @@ jobs:
           code_changed="false"
           while IFS= read -r file; do
             [[ -z "${file}" ]] && continue
-            if [[ "${file}" =~ ^(src/|tests/|Cargo\.toml$|Cargo\.lock$|pyproject\.toml$|\.github/workflows/ci\.yml$) ]]; then
+            if [[ "${file}" =~ ^(src/|tests/|Cargo\.toml$|Cargo\.lock$|pyproject\.toml$|\.github/workflows/|SECURITY\.md$|CHANGELOG\.md$|README\.md$|LICENSE-) ]]; then
               code_changed="true"
               break
             fi
@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          found=$(find . -name "build.rs" -not -path "*/target/*" -print)
+          found=$(find . \( -name .git -o -name target \) -prune -o -name 'build.rs' -print)
           if [[ -n "${found}" ]]; then
             echo "::error::Forbidden build.rs detected in repository:"
             echo "${found}"
@@ -89,11 +89,13 @@ jobs:
           echo "OK: Version strings match (${cargo_ver})."
 
       - name: Install Rust toolchain
-        if: steps.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: ${{ steps.changes.outputs.code_changed == 'true' && 'rustfmt, clippy' || '' }}
+
+      - name: Run release governance invariants
+        run: cargo test --locked --test release_governance
 
       - name: Verify zero external crates in dependency tree
         if: steps.changes.outputs.code_changed == 'true'
@@ -132,10 +134,10 @@ jobs:
           persist-credentials: false
 
       - name: Dependency Review
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: low
-          deny-licenses: GPL-2.0, GPL-3.0, AGPL-1.0, AGPL-3.0, LGPL-2.1, LGPL-3.0
+          allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0
 
   test-matrix:
     name: Test (${{ matrix.os }})

@@ -32,11 +32,5 @@ Issues = "https://github.com/Xpt0xZv/svol/issues"
 
 [tool.maturin]
 bindings = "bin"
-manifest-path = "Cargo.toml"
 strip = true
 locked = true
-include = [
-    { path = "LICENSE-MIT", format = "sdist" },
-    { path = "LICENSE-APACHE", format = "sdist" },
-    { path = "CHANGELOG.md", format = "sdist" },
-]
