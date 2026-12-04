@@ -74,7 +74,8 @@ When submitting a report, please include:
 - `sanitize_for_terminal` (`src/error.rs`) replaces C0 control bytes (`<= 0x1F`), `DEL` (`0x7F`), C1 controls (`0x80..=0x9F`), BiDi overrides/isolates/marks (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`), and `U+FEFF` 1-for-1 with `U+FFFD` at `XmlError` construction and terminal `Display` rendering.
 - `push_json_escaped` escapes control, `DEL`, C1, BiDi, and zero-width characters in JSON diagnostics.
 
-### 8. Release Provenance & OIDC Supply-Chain Security
+### 8. Release Provenance & Supply-Chain Security
 - CI and release workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) enforce top-level `permissions: {}` default-deny, `persist-credentials: false` on every checkout, and 40-character immutable commit SHA pinning for all GitHub Actions.
-- Release archives and `SHA256SUMS` receive SLSA build provenance attestations via `actions/attest-build-provenance`.
-- Package publishing to PyPI (`pypa/gh-action-pypi-publish` with `attestations: true`) and `crates.io` (`rust-lang/crates-io-auth-action`) uses secretless OIDC Trusted Publishing restricted to protected `pypi` and `crates-io` GitHub environments.
+- Cryptographic SLSA build provenance attestations (`actions/attest-build-provenance`) are generated on GitHub Actions for all binary release archives, `SHA256SUMS`, and Python distributions (`*.whl`, `*.tar.gz`), verifiable via `gh attestation verify <artifact> --repo Xpt0xZv/svol`.
+- Package publishing to PyPI (`pypa/gh-action-pypi-publish` with `attestations: true`) uses secretless OIDC Trusted Publishing restricted to the protected `pypi` GitHub environment.
+- Package publishing to `crates.io` (`cargo publish --locked`) is restricted to the protected `crates-io` GitHub environment (`permissions: contents: read`) using an environment-scoped `CARGO_REGISTRY_TOKEN` secret with pre-publish SemVer parity and `crates.io` API HTTP idempotency verification.

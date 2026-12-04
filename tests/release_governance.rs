@@ -1,0 +1,2296 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const EXPECTED_SPDX_LICENSE: &str = "MIT OR Apache-2.0";
+const EXPECTED_REPO_URL: &str = "https://github.com/Xpt0xZv/svol";
+const EXPECTED_CRATES_IO_OWNER_LOGIN: &str = "xpt0xzv";
+const EXPECTED_RELEASE_TAG_GUARD: &str =
+    "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+const EXPECTED_RELEASE_CONCURRENCY_GROUP: &str =
+    "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}";
+
+const EXPECTED_CARGO_INCLUDE: &[&str] = &[
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/CHANGELOG.md",
+];
+
+const EXPECTED_WORKFLOW_FILES: &[&str] = &["ci.yml", "codeql.yml", "release.yml", "scorecard.yml"];
+
+const EXPECTED_CI_CODE_CHANGED_TOKENS: &[&str] = &[
+    "src/",
+    "tests/",
+    "Cargo\\.toml$",
+    "Cargo\\.lock$",
+    "pyproject\\.toml$",
+    "\\.github/workflows/",
+    "SECURITY\\.md$",
+    "CHANGELOG\\.md$",
+    "README\\.md$",
+    "LICENSE-",
+];
+
+const APPROVED_PERMISSIVE_SPDX_LICENSES: &[&str] = &[
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+];
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn is_valid_semver(version: &str) -> bool {
+    let (core, pre) = match version.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (version, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return false;
+        }
+    }
+    if let Some(pre_str) = pre {
+        if pre_str.is_empty() {
+            return false;
+        }
+        for ident in pre_str.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+#[derive(Debug, Default)]
+struct ParsedToml {
+    sections: BTreeMap<String, BTreeMap<String, String>>,
+    section_headers: Vec<String>,
+}
+
+fn parse_simple_toml(content: &str) -> Result<ParsedToml, String> {
+    let mut parsed = ParsedToml::default();
+    let mut current_section = String::new();
+    let mut pending_array_key: Option<String> = None;
+    let mut pending_array_buf = String::new();
+    let mut bracket_depth: i32 = 0;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if let Some(key) = pending_array_key.take() {
+            pending_array_buf.push(' ');
+            pending_array_buf.push_str(line);
+            bracket_depth += count_brackets_outside_quotes(line);
+            if bracket_depth <= 0 {
+                parsed
+                    .sections
+                    .entry(current_section.clone())
+                    .or_default()
+                    .insert(key, pending_array_buf.trim().to_string());
+                pending_array_buf.clear();
+            } else {
+                pending_array_key = Some(key);
+            }
+            continue;
+        }
+
+        if line.starts_with("[[") && line.ends_with("]]") && line.len() > 4 {
+            let name = line[2..line.len() - 2].trim();
+            let indexed_name = format!("[[{}#{}]]", name, parsed.section_headers.len());
+            parsed.section_headers.push(indexed_name.clone());
+            current_section = indexed_name;
+            parsed.sections.entry(current_section.clone()).or_default();
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') && line.len() > 2 {
+            let name = line[1..line.len() - 1].trim().to_string();
+            parsed.section_headers.push(name.clone());
+            current_section = name;
+            parsed.sections.entry(current_section.clone()).or_default();
+            continue;
+        }
+
+        let Some((raw_k, raw_v)) = line.split_once('=') else {
+            return Err(format!(
+                "TOML line {line_no}: expected key = value, got `{line}`"
+            ));
+        };
+        let key = raw_k.trim().to_string();
+        let val = raw_v.trim();
+        let delta = count_brackets_outside_quotes(val);
+        if val.starts_with('[') && delta > 0 {
+            bracket_depth = delta;
+            pending_array_buf = val.to_string();
+            pending_array_key = Some(key);
+        } else {
+            parsed
+                .sections
+                .entry(current_section.clone())
+                .or_default()
+                .insert(key, val.to_string());
+        }
+    }
+
+    if let Some(key) = pending_array_key {
+        return Err(format!("unclosed array value for key `{key}`"));
+    }
+    Ok(parsed)
+}
+
+fn count_brackets_outside_quotes(s: &str) -> i32 {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    for b in s.bytes() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'[' {
+            depth += 1;
+        } else if b == b']' {
+            depth -= 1;
+        }
+    }
+    depth
+}
+
+fn unquote_toml_str(val: &str) -> Option<&str> {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        Some(&trimmed[1..trimmed.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn parse_toml_inline_table_str_field<'a>(val: &'a str, target_key: &str) -> Option<&'a str> {
+    let inner = val.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for i in 0..=bytes.len() {
+        if i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+                continue;
+            }
+            if b == b'"' {
+                in_quotes = true;
+                continue;
+            }
+            if b != b',' {
+                continue;
+            }
+        }
+        let pair = inner[start..i].trim();
+        start = i + 1;
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=')?;
+        if k.trim() == target_key {
+            return unquote_toml_str(v);
+        }
+    }
+    None
+}
+
+fn parse_toml_string_array(val: &str) -> Result<Vec<String>, String> {
+    let trimmed = val.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(format!("expected TOML array `[...]`, got `{trimmed}`"));
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut saw_quoted = false;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if in_quotes {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+                saw_quoted = true;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            if saw_quoted {
+                items.push(current.clone());
+                current.clear();
+                saw_quoted = false;
+            } else if !current.trim().is_empty() {
+                return Err(format!("non-string element in TOML array: `{trimmed}`"));
+            }
+        } else if !ch.is_whitespace() && !saw_quoted {
+            return Err(format!(
+                "unexpected token `{ch}` in TOML string array `{trimmed}`"
+            ));
+        }
+    }
+    if in_quotes {
+        return Err(format!("unterminated string in TOML array `{trimmed}`"));
+    }
+    if saw_quoted {
+        items.push(current);
+    }
+    Ok(items)
+}
+
+fn is_forbidden_cargo_dep_path(raw_path: &str) -> bool {
+    let compact: String = raw_path.chars().filter(|c| !c.is_whitespace()).collect();
+    let normalized = compact.trim_start_matches("[[").trim_end_matches("]]");
+    let normalized = normalized.split('#').next().unwrap_or(normalized);
+    if normalized == "dev-dependencies" || normalized == "build-dependencies" {
+        return true;
+    }
+    for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        let prefix = format!("{kind}.");
+        let suffix = format!(".{kind}");
+        let infix = format!(".{kind}.");
+        if normalized.starts_with(&prefix)
+            || normalized.ends_with(&suffix)
+            || normalized.contains(&infix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_manifests_and_changelog(
+    cargo_toml: &str,
+    cargo_lock: &str,
+    pyproject_toml: &str,
+    changelog: &str,
+) -> Result<String, String> {
+    let cargo = parse_simple_toml(cargo_toml)?;
+    let pkg = cargo
+        .sections
+        .get("package")
+        .ok_or_else(|| "Cargo.toml missing `[package]`".to_string())?;
+
+    let cargo_name = pkg
+        .get("name")
+        .and_then(|v| unquote_toml_str(v))
+        .ok_or_else(|| "Cargo.toml missing `[package].name`".to_string())?;
+    if cargo_name != "svol" {
+        return Err(format!("expected package name `svol`, got `{cargo_name}`"));
+    }
+
+    let cargo_ver = pkg
+        .get("version")
+        .and_then(|v| unquote_toml_str(v))
+        .ok_or_else(|| "Cargo.toml missing `[package].version`".to_string())?;
+    if !is_valid_semver(cargo_ver) {
+        return Err(format!(
+            "Cargo.toml version `{cargo_ver}` is not valid SemVer"
+        ));
+    }
+
+    let cargo_license = pkg
+        .get("license")
+        .and_then(|v| unquote_toml_str(v))
+        .ok_or_else(|| "Cargo.toml missing `[package].license`".to_string())?;
+    if cargo_license != EXPECTED_SPDX_LICENSE {
+        return Err(format!(
+            "Cargo.toml `[package].license` must equal `{EXPECTED_SPDX_LICENSE}`, got `{cargo_license}`"
+        ));
+    }
+
+    if pkg.contains_key("build") {
+        return Err("Cargo.toml `[package]` must not specify a `build` script".to_string());
+    }
+    if pkg.contains_key("exclude") {
+        return Err(
+            "Cargo.toml `[package]` must use fail-closed `include` allowlist without `exclude`"
+                .to_string(),
+        );
+    }
+
+    let raw_include = pkg.get("include").ok_or_else(|| {
+        "Cargo.toml `[package]` missing fail-closed `include` allowlist".to_string()
+    })?;
+    let include_items = parse_toml_string_array(raw_include)?;
+    if include_items != EXPECTED_CARGO_INCLUDE {
+        return Err(format!(
+            "Cargo.toml `[package].include` mismatch: expected {:?}, got {:?}",
+            EXPECTED_CARGO_INCLUDE, include_items
+        ));
+    }
+
+    // Zero external Rust dependencies across all Cargo.toml sections, sub-tables, and dotted keys
+    for header in &cargo.section_headers {
+        if is_forbidden_cargo_dep_path(header) {
+            return Err(format!(
+                "forbidden dependency section `[{header}]` in Cargo.toml"
+            ));
+        }
+    }
+    for (section_name, entries) in &cargo.sections {
+        for key in entries.keys() {
+            if key == "dependencies"
+                || key == "dev-dependencies"
+                || key == "build-dependencies"
+                || is_forbidden_cargo_dep_path(key)
+            {
+                return Err(format!(
+                    "forbidden dependency key `{key}` in Cargo.toml section `[{section_name}]`"
+                ));
+            }
+        }
+    }
+    if let Some(deps) = cargo.sections.get("dependencies") {
+        if !deps.is_empty() {
+            return Err(format!(
+                "Cargo.toml `[dependencies]` must be empty (std-only), found: {:?}",
+                deps.keys().collect::<Vec<_>>()
+            ));
+        }
+    }
+
+    // Cargo.lock must contain solely the root `svol` package with matching version
+    let lock = parse_simple_toml(cargo_lock)?;
+    let lock_pkgs: Vec<&BTreeMap<String, String>> = lock
+        .sections
+        .iter()
+        .filter(|(k, _)| k.starts_with("[[package#"))
+        .map(|(_, v)| v)
+        .collect();
+    if lock_pkgs.len() != 1 {
+        return Err(format!(
+            "Cargo.lock must contain exactly 1 `[[package]]` (svol), found {}",
+            lock_pkgs.len()
+        ));
+    }
+    let lock_name = lock_pkgs[0]
+        .get("name")
+        .and_then(|v| unquote_toml_str(v))
+        .unwrap_or("");
+    let lock_ver = lock_pkgs[0]
+        .get("version")
+        .and_then(|v| unquote_toml_str(v))
+        .unwrap_or("");
+    if lock_name != "svol" || lock_ver != cargo_ver {
+        return Err(format!(
+            "Cargo.lock root package mismatch: expected svol {cargo_ver}, got {lock_name} {lock_ver}"
+        ));
+    }
+    if lock_pkgs[0].contains_key("dependencies") {
+        return Err("Cargo.lock `svol` entry must not declare external dependencies".to_string());
+    }
+
+    // pyproject.toml parity & zero Python runtime dependencies
+    let py = parse_simple_toml(pyproject_toml)?;
+    let project = py
+        .sections
+        .get("project")
+        .ok_or_else(|| "pyproject.toml missing `[project]`".to_string())?;
+    let py_name = project
+        .get("name")
+        .and_then(|v| unquote_toml_str(v))
+        .ok_or_else(|| "pyproject.toml missing `[project].name`".to_string())?;
+    if py_name != "svol" {
+        return Err(format!("pyproject.toml name mismatch: `{py_name}`"));
+    }
+    let py_ver = project
+        .get("version")
+        .and_then(|v| unquote_toml_str(v))
+        .ok_or_else(|| "pyproject.toml missing `[project].version`".to_string())?;
+    if py_ver != cargo_ver {
+        return Err(format!(
+            "version mismatch: Cargo.toml={cargo_ver} vs pyproject.toml={py_ver}"
+        ));
+    }
+    let py_license = project
+        .get("license")
+        .and_then(|v| parse_toml_inline_table_str_field(v, "text"))
+        .ok_or_else(|| {
+            "pyproject.toml missing `[project].license = { text = \"...\" }`".to_string()
+        })?;
+    if py_license != EXPECTED_SPDX_LICENSE {
+        return Err(format!(
+            "pyproject.toml `[project].license.text` must equal `{EXPECTED_SPDX_LICENSE}`, got `{py_license}`"
+        ));
+    }
+    let py_deps_raw = project
+        .get("dependencies")
+        .ok_or_else(|| "pyproject.toml missing `[project].dependencies = []`".to_string())?;
+    let py_deps = parse_toml_string_array(py_deps_raw)?;
+    if !py_deps.is_empty() {
+        return Err(format!(
+            "pyproject.toml `[project].dependencies` must be empty, got {py_deps:?}"
+        ));
+    }
+
+    let maturin = py
+        .sections
+        .get("tool.maturin")
+        .ok_or_else(|| "pyproject.toml missing `[tool.maturin]`".to_string())?;
+    if maturin.get("bindings").and_then(|v| unquote_toml_str(v)) != Some("bin") {
+        return Err("pyproject.toml `[tool.maturin].bindings` must be `\"bin\"`".to_string());
+    }
+    if maturin.get("locked").map(|s| s.as_str()) != Some("true") {
+        return Err("pyproject.toml `[tool.maturin].locked` must be `true`".to_string());
+    }
+    if maturin.get("strip").map(|s| s.as_str()) != Some("true") {
+        return Err("pyproject.toml `[tool.maturin].strip` must be `true`".to_string());
+    }
+
+    // CHANGELOG.md heading & tag link parity
+    let expected_heading_prefix = format!("## [{cargo_ver}] - ");
+    let has_heading = changelog.lines().any(|line| {
+        if let Some(date_part) = line.strip_prefix(&expected_heading_prefix) {
+            is_iso_date(date_part.trim())
+        } else {
+            false
+        }
+    });
+    if !has_heading {
+        return Err(format!(
+            "CHANGELOG.md missing release heading `{expected_heading_prefix}YYYY-MM-DD`"
+        ));
+    }
+
+    let expected_link = format!("[{cargo_ver}]: {EXPECTED_REPO_URL}/releases/tag/v{cargo_ver}");
+    if !changelog.lines().any(|line| line.trim() == expected_link) {
+        return Err(format!(
+            "CHANGELOG.md missing release tag reference link `{expected_link}`"
+        ));
+    }
+
+    Ok(cargo_ver.to_string())
+}
+
+fn is_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 10
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+fn unquote_yaml_scalar(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn is_40_char_lowercase_hex(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_yaml_block_indicator(val: &str) -> bool {
+    let bytes = val.trim().as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if first != b'|' && first != b'>' {
+        return false;
+    }
+    let mut saw_chomp = false;
+    let mut saw_digit = false;
+    for &b in rest {
+        if (b == b'-' || b == b'+') && !saw_chomp {
+            saw_chomp = true;
+        } else if (b'1'..=b'9').contains(&b) && !saw_digit {
+            saw_digit = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn detect_unclosed_yaml_quote(val: &str) -> Result<Option<u8>, &'static str> {
+    let bytes = val.trim().as_bytes();
+    let Some((&quote, rest)) = bytes.split_first() else {
+        return Ok(None);
+    };
+    if quote == b'"' {
+        let mut escaped = false;
+        for (idx, &b) in rest.iter().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                if !rest[idx + 1..].iter().all(|c| c.is_ascii_whitespace()) {
+                    return Err("unexpected trailing tokens after double-quoted YAML scalar");
+                }
+                return Ok(None);
+            }
+        }
+        Ok(Some(b'"'))
+    } else if quote == b'\'' {
+        let mut i = 0usize;
+        while i < rest.len() {
+            if rest[i] == b'\'' {
+                if i + 1 < rest.len() && rest[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if !rest[i + 1..].iter().all(|c| c.is_ascii_whitespace()) {
+                    return Err("unexpected trailing tokens after single-quoted YAML scalar");
+                }
+                return Ok(None);
+            }
+            i += 1;
+        }
+        Ok(Some(b'\''))
+    } else {
+        Ok(None)
+    }
+}
+
+fn yaml_quote_closes_on_continuation_line(raw_line: &str, quote: u8) -> Result<bool, &'static str> {
+    let bytes = raw_line.as_bytes();
+    if quote == b'"' {
+        let mut escaped = false;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let rest = strip_yaml_comment(&raw_line[idx + 1..]).trim();
+                if !rest.is_empty() {
+                    return Err("unexpected trailing tokens after closing `\"` in `run:` scalar");
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                let rest = strip_yaml_comment(&raw_line[i + 1..]).trim();
+                if !rest.is_empty() {
+                    return Err("unexpected trailing tokens after closing `'` in `run:` scalar");
+                }
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ActiveScalar {
+    Block {
+        base_indent: usize,
+        content_indent: Option<usize>,
+        is_run: bool,
+    },
+    QuotedRun {
+        base_indent: usize,
+        quote: u8,
+        start_line: usize,
+    },
+    PlainRun {
+        key_col: usize,
+    },
+}
+
+fn validate_workflow_common(file_name: &str, content: &str) -> Result<(), String> {
+    let mut has_top_level_empty_permissions = false;
+    let mut active_scalar: Option<ActiveScalar> = None;
+    // Active checkout step tracking: (step_dash_indent, saw_persist_credentials_false, start_line)
+    let mut pending_checkout: Option<(usize, bool, usize)> = None;
+    let mut saw_any_uses = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+
+        if let Some(state) = active_scalar {
+            match state {
+                ActiveScalar::QuotedRun {
+                    base_indent,
+                    quote,
+                    start_line,
+                } => {
+                    if raw_line.contains("${{") {
+                        return Err(format!(
+                            "{file_name}:{line_no}: forbidden `${{{{` interpolation inside quoted `run:` script"
+                        ));
+                    }
+                    if raw_line.trim().is_empty() {
+                        continue;
+                    }
+                    let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+                    if indent <= base_indent {
+                        return Err(format!(
+                            "{file_name}:{start_line}: unclosed or under-indented multiline quoted `run:` scalar at line {line_no}"
+                        ));
+                    }
+                    let closed = yaml_quote_closes_on_continuation_line(raw_line, quote)
+                        .map_err(|msg| format!("{file_name}:{line_no}: {msg}"))?;
+                    if closed {
+                        active_scalar = None;
+                    }
+                    continue;
+                }
+                ActiveScalar::Block {
+                    base_indent,
+                    content_indent,
+                    is_run,
+                } => {
+                    if raw_line.trim().is_empty() {
+                        continue;
+                    }
+                    let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+                    match content_indent {
+                        None => {
+                            if indent > base_indent {
+                                if is_run && raw_line.contains("${{") {
+                                    return Err(format!(
+                                        "{file_name}:{line_no}: forbidden `${{{{` interpolation inside `run:` script"
+                                    ));
+                                }
+                                active_scalar = Some(ActiveScalar::Block {
+                                    base_indent,
+                                    content_indent: Some(indent),
+                                    is_run,
+                                });
+                                continue;
+                            }
+                            active_scalar = None;
+                        }
+                        Some(ci) => {
+                            if indent >= ci {
+                                if is_run && raw_line.contains("${{") {
+                                    return Err(format!(
+                                        "{file_name}:{line_no}: forbidden `${{{{` interpolation inside `run:` script"
+                                    ));
+                                }
+                                continue;
+                            }
+                            active_scalar = None;
+                        }
+                    }
+                }
+                ActiveScalar::PlainRun { key_col } => {
+                    if raw_line.trim().is_empty() {
+                        continue;
+                    }
+                    let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+                    if indent > key_col {
+                        if raw_line.contains("${{") {
+                            return Err(format!(
+                                "{file_name}:{line_no}: forbidden `${{{{` interpolation inside `run:` script"
+                            ));
+                        }
+                        continue;
+                    }
+                    active_scalar = None;
+                }
+            }
+        }
+
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        if trimmed_start.starts_with('\t') {
+            return Err(format!(
+                "{file_name}:{line_no}: forbidden tab indentation in workflow YAML"
+            ));
+        }
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+
+        let indent = raw_line.len() - trimmed_start.len();
+        let clean = strip_yaml_comment(trimmed_start).trim_end();
+        if clean.is_empty() {
+            continue;
+        }
+
+        // Check if an active `actions/checkout` step just ended without `persist-credentials: false`
+        if let Some((step_indent, saw_persist_false, checkout_line)) = pending_checkout {
+            let step_ended =
+                indent < step_indent || (indent == step_indent && clean.starts_with("- "));
+            if step_ended {
+                if !saw_persist_false {
+                    return Err(format!(
+                        "{file_name}:{checkout_line}: `actions/checkout` step missing `persist-credentials: false`"
+                    ));
+                }
+                pending_checkout = None;
+            }
+        }
+
+        if indent == 0 {
+            if let Some((raw_top_k, raw_top_v)) = clean.split_once(':') {
+                if unquote_yaml_scalar(raw_top_k) == "permissions" {
+                    if raw_top_v.trim() == "{}" {
+                        has_top_level_empty_permissions = true;
+                    } else {
+                        return Err(format!(
+                            "{file_name}:{line_no}: top-level `permissions` must be `{{}}`, got `{}`",
+                            raw_top_v.trim()
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Normalize optional sequence dash (`- key: val` vs `key: val`)
+        let (key_col, mapping_part, step_dash_indent) =
+            if let Some(after_dash) = clean.strip_prefix("- ") {
+                let extra_spaces = after_dash.len() - after_dash.trim_start_matches(' ').len();
+                (
+                    indent + 2 + extra_spaces,
+                    after_dash.trim_start_matches(' '),
+                    Some(indent),
+                )
+            } else {
+                (indent, clean, None)
+            };
+
+        if let Some((raw_key, raw_val)) = mapping_part.split_once(':') {
+            let key = unquote_yaml_scalar(raw_key);
+            let val = raw_val.trim();
+            let base_indent = step_dash_indent.unwrap_or(indent);
+
+            // Track `persist-credentials: false` inside an active checkout step
+            if key == "persist-credentials" {
+                if let Some((_, ref mut saw_persist_false, checkout_line)) = pending_checkout {
+                    if unquote_yaml_scalar(val) == "false" {
+                        *saw_persist_false = true;
+                    } else {
+                        return Err(format!(
+                            "{file_name}:{line_no}: `actions/checkout` (from line {checkout_line}) sets `persist-credentials: {val}` instead of `false`"
+                        ));
+                    }
+                }
+            }
+
+            if key == "uses" {
+                saw_any_uses = true;
+                let unquoted = unquote_yaml_scalar(val);
+                let Some((action_ref, rev)) = unquoted.split_once('@') else {
+                    return Err(format!(
+                        "{file_name}:{line_no}: `uses: {unquoted}` missing `@<40-char-sha>` pin"
+                    ));
+                };
+                if action_ref.is_empty()
+                    || !action_ref.contains('/')
+                    || action_ref.starts_with('.')
+                    || action_ref.starts_with("docker://")
+                {
+                    return Err(format!(
+                        "{file_name}:{line_no}: disallowed action reference `{unquoted}`"
+                    ));
+                }
+                if !is_40_char_lowercase_hex(rev) {
+                    return Err(format!(
+                        "{file_name}:{line_no}: `uses: {unquoted}` must be pinned to a 40-char lowercase hex commit SHA"
+                    ));
+                }
+                if action_ref == "actions/checkout" {
+                    let step_indent = step_dash_indent.unwrap_or_else(|| indent.saturating_sub(2));
+                    pending_checkout = Some((step_indent, false, line_no));
+                }
+            } else if key == "run" {
+                if val.is_empty() {
+                    return Err(format!(
+                        "{file_name}:{line_no}: empty `run:` key without explicit command or `|` block scalar"
+                    ));
+                }
+                if val.contains("${{") {
+                    return Err(format!(
+                        "{file_name}:{line_no}: forbidden `${{{{` interpolation inside inline `run:` script"
+                    ));
+                }
+                if is_yaml_block_indicator(val) {
+                    active_scalar = Some(ActiveScalar::Block {
+                        base_indent,
+                        content_indent: None,
+                        is_run: true,
+                    });
+                } else {
+                    let unclosed_quote = detect_unclosed_yaml_quote(val)
+                        .map_err(|msg| format!("{file_name}:{line_no}: {msg}"))?;
+                    if let Some(quote) = unclosed_quote {
+                        active_scalar = Some(ActiveScalar::QuotedRun {
+                            base_indent,
+                            quote,
+                            start_line: line_no,
+                        });
+                    } else {
+                        active_scalar = Some(ActiveScalar::PlainRun { key_col });
+                    }
+                }
+            } else if is_yaml_block_indicator(val) {
+                active_scalar = Some(ActiveScalar::Block {
+                    base_indent,
+                    content_indent: None,
+                    is_run: false,
+                });
+            }
+        }
+    }
+
+    if let Some(ActiveScalar::QuotedRun { start_line, .. }) = active_scalar {
+        return Err(format!(
+            "{file_name}:{start_line}: unclosed multiline quoted `run:` scalar at EOF"
+        ));
+    }
+
+    if let Some((_, saw_persist_false, checkout_line)) = pending_checkout {
+        if !saw_persist_false {
+            return Err(format!(
+                "{file_name}:{checkout_line}: `actions/checkout` step missing `persist-credentials: false`"
+            ));
+        }
+    }
+
+    if !has_top_level_empty_permissions {
+        return Err(format!(
+            "{file_name}: missing top-level `permissions: {{}}` default-deny declaration"
+        ));
+    }
+    if !saw_any_uses {
+        return Err(format!("{file_name}: expected at least one `uses:` step"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct StepSummary {
+    if_cond: Option<String>,
+    run_inline: Option<String>,
+    run_body: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct JobSummary {
+    if_cond: Option<String>,
+    needs: Vec<String>,
+    permissions: BTreeMap<String, String>,
+    environment_name: Option<String>,
+    matrix_includes: Vec<BTreeMap<String, String>>,
+    steps: Vec<StepSummary>,
+    raw_lines: Vec<String>,
+}
+
+fn parse_inline_yaml_list(val: &str) -> Vec<String> {
+    let trimmed = val.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner
+            .split(',')
+            .map(unquote_yaml_scalar)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    } else if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![unquote_yaml_scalar(trimmed).to_string()]
+    }
+}
+
+fn parse_top_level_concurrency_group(content: &str) -> Option<String> {
+    let mut in_concurrency = false;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for raw_line in content.lines() {
+        if let Some(parent_indent) = block_scalar_indent {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed_start.len();
+        let clean = strip_yaml_comment(trimmed_start).trim_end();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some((_, raw_val)) = clean.split_once(':') {
+            if is_yaml_block_indicator(raw_val.trim()) {
+                block_scalar_indent = Some(indent);
+            }
+        }
+        if indent == 0 {
+            in_concurrency = clean == "concurrency:";
+            continue;
+        }
+        if in_concurrency && indent == 2 {
+            if let Some(rest) = clean.strip_prefix("group:") {
+                return Some(unquote_yaml_scalar(rest).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn apply_step_field(step: &mut StepSummary, key: &str, val: &str) -> bool {
+    match key {
+        "if" => {
+            step.if_cond = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
+        "run" => {
+            if is_yaml_block_indicator(val) {
+                true
+            } else {
+                step.run_inline = Some(unquote_yaml_scalar(val).to_string());
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
+    let mut jobs: BTreeMap<String, JobSummary> = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+    let mut sub_section: Option<&'static str> = None;
+    let mut in_matrix_include = false;
+    // (base_indent, content_indent, is_step_run_block)
+    let mut block_scalar: Option<(usize, Option<usize>, bool)> = None;
+
+    for raw_line in content.lines() {
+        if let Some((base_indent, content_indent, is_step_run)) = block_scalar {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+            let still_in_block = match content_indent {
+                None => indent > base_indent,
+                Some(ci) => indent >= ci,
+            };
+            if still_in_block {
+                let next_ci = content_indent.or(Some(indent));
+                block_scalar = Some((base_indent, next_ci, is_step_run));
+                if let Some(ref job_name) = current_job {
+                    if let Some(job) = jobs.get_mut(job_name) {
+                        job.raw_lines.push(raw_line.to_string());
+                        if is_step_run {
+                            if let Some(step) = job.steps.last_mut() {
+                                step.run_body.push(raw_line.to_string());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            block_scalar = None;
+        }
+
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed_start.len();
+        let clean = strip_yaml_comment(trimmed_start).trim_end();
+        if clean.is_empty() {
+            continue;
+        }
+
+        if indent == 0 {
+            in_jobs = clean == "jobs:";
+            current_job = None;
+            sub_section = None;
+            in_matrix_include = false;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+
+        if indent == 2 {
+            if let Some(job_id) = clean.strip_suffix(':') {
+                let name = unquote_yaml_scalar(job_id).to_string();
+                jobs.entry(name.clone()).or_default();
+                current_job = Some(name);
+                sub_section = None;
+                in_matrix_include = false;
+            }
+            continue;
+        }
+
+        let Some(ref job_name) = current_job else {
+            continue;
+        };
+        let Some(job) = jobs.get_mut(job_name) else {
+            continue;
+        };
+        job.raw_lines.push(clean.to_string());
+
+        let mut entered_step_run_block = false;
+
+        if indent == 4 {
+            in_matrix_include = false;
+            if let Some((k, v)) = clean.split_once(':') {
+                let key = unquote_yaml_scalar(k);
+                let val = v.trim();
+                match key {
+                    "if" => {
+                        job.if_cond = Some(unquote_yaml_scalar(val).to_string());
+                        sub_section = None;
+                    }
+                    "needs" => {
+                        if val.is_empty() {
+                            sub_section = Some("needs");
+                        } else {
+                            job.needs.extend(parse_inline_yaml_list(val));
+                            sub_section = None;
+                        }
+                    }
+                    "permissions" => {
+                        if val == "{}" {
+                            job.permissions.clear();
+                            sub_section = None;
+                        } else if val.is_empty() {
+                            sub_section = Some("permissions");
+                        } else {
+                            job.permissions
+                                .insert("*".to_string(), unquote_yaml_scalar(val).to_string());
+                            sub_section = None;
+                        }
+                    }
+                    "environment" => {
+                        if val.is_empty() {
+                            sub_section = Some("environment");
+                        } else {
+                            job.environment_name = Some(unquote_yaml_scalar(val).to_string());
+                            sub_section = None;
+                        }
+                    }
+                    "strategy" => {
+                        sub_section = Some("strategy");
+                    }
+                    "steps" => {
+                        sub_section = Some("steps");
+                    }
+                    _ => {
+                        sub_section = None;
+                    }
+                }
+            }
+            if let Some((_, raw_val)) = clean.split_once(':') {
+                if is_yaml_block_indicator(raw_val.trim()) {
+                    block_scalar = Some((indent, None, false));
+                }
+            }
+            continue;
+        }
+
+        match sub_section {
+            Some("needs") if indent >= 6 => {
+                if let Some(item) = clean.strip_prefix("- ") {
+                    job.needs.push(unquote_yaml_scalar(item).to_string());
+                }
+            }
+            Some("permissions") if indent == 6 => {
+                if let Some((k, v)) = clean.split_once(':') {
+                    job.permissions.insert(
+                        unquote_yaml_scalar(k).to_string(),
+                        unquote_yaml_scalar(v).to_string(),
+                    );
+                }
+            }
+            Some("environment") if indent == 6 => {
+                if let Some((k, v)) = clean.split_once(':') {
+                    if unquote_yaml_scalar(k) == "name" {
+                        job.environment_name = Some(unquote_yaml_scalar(v).to_string());
+                    }
+                }
+            }
+            Some("strategy") => {
+                if indent == 8 && clean == "include:" {
+                    in_matrix_include = true;
+                } else if indent <= 8 && !clean.starts_with("- ") {
+                    in_matrix_include = false;
+                } else if in_matrix_include && indent >= 10 {
+                    if let Some(after_dash) = clean.strip_prefix("- ") {
+                        let mut entry = BTreeMap::new();
+                        if let Some((k, v)) = after_dash.split_once(':') {
+                            entry.insert(
+                                unquote_yaml_scalar(k).to_string(),
+                                unquote_yaml_scalar(v).to_string(),
+                            );
+                        }
+                        job.matrix_includes.push(entry);
+                    } else if let Some((k, v)) = clean.split_once(':') {
+                        if let Some(last) = job.matrix_includes.last_mut() {
+                            last.insert(
+                                unquote_yaml_scalar(k).to_string(),
+                                unquote_yaml_scalar(v).to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+            Some("steps") => {
+                if indent == 6 {
+                    if let Some(after_dash) = clean.strip_prefix("- ") {
+                        let mut step = StepSummary::default();
+                        if let Some((k, v)) = after_dash.trim_start_matches(' ').split_once(':') {
+                            entered_step_run_block =
+                                apply_step_field(&mut step, unquote_yaml_scalar(k), v.trim());
+                        }
+                        job.steps.push(step);
+                    }
+                } else if indent == 8 {
+                    if let Some((k, v)) = clean.split_once(':') {
+                        if let Some(step) = job.steps.last_mut() {
+                            entered_step_run_block =
+                                apply_step_field(step, unquote_yaml_scalar(k), v.trim());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some((_, raw_val)) = clean.split_once(':') {
+            if is_yaml_block_indicator(raw_val.trim()) {
+                block_scalar = Some((indent, None, entered_step_run_block));
+            }
+        }
+    }
+
+    jobs
+}
+
+fn validate_ci_workflow(content: &str) -> Result<(), String> {
+    validate_workflow_common("ci.yml", content)?;
+
+    let jobs = parse_workflow_jobs(content);
+    let hygiene = jobs
+        .get("supply-chain-hygiene")
+        .ok_or_else(|| "ci.yml missing `supply-chain-hygiene` job".to_string())?;
+
+    if !hygiene
+        .raw_lines
+        .iter()
+        .any(|line| line.contains("core.quotePath=false"))
+    {
+        return Err(
+            "ci.yml `supply-chain-hygiene` must pass `-c core.quotePath=false` to `git diff`"
+                .to_string(),
+        );
+    }
+
+    let regex_line = hygiene
+        .raw_lines
+        .iter()
+        .find(|line| line.contains("\"${file}\" =~"))
+        .ok_or_else(|| {
+            "ci.yml `supply-chain-hygiene` missing `code_changed` file-matching regex".to_string()
+        })?;
+
+    for token in EXPECTED_CI_CODE_CHANGED_TOKENS {
+        if !regex_line.contains(token) {
+            return Err(format!(
+                "ci.yml `code_changed` regex missing required pattern `{token}` in `{}`",
+                regex_line.trim()
+            ));
+        }
+    }
+
+    let has_unconditional_governance_test = hygiene.steps.iter().any(|step| {
+        step.if_cond.is_none()
+            && (step.run_inline.as_deref() == Some("cargo test --locked --test release_governance")
+                || step
+                    .run_body
+                    .iter()
+                    .any(|l| l.trim() == "cargo test --locked --test release_governance"))
+    });
+    if !has_unconditional_governance_test {
+        return Err(
+            "ci.yml `supply-chain-hygiene` must unconditionally run `cargo test --locked --test release_governance`"
+                .to_string(),
+        );
+    }
+
+    // Dependency Review must enforce an explicit permissive SPDX `allow-licenses` allowlist
+    let dep_review = jobs
+        .get("dependency-review")
+        .ok_or_else(|| "ci.yml missing `dependency-review` job".to_string())?;
+    let allow_licenses_raw = dep_review
+        .raw_lines
+        .iter()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if unquote_yaml_scalar(k) == "allow-licenses" {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            "ci.yml `dependency-review` must configure explicit `allow-licenses` allowlist"
+                .to_string()
+        })?;
+
+    let cleaned_list = allow_licenses_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(allow_licenses_raw);
+    let parsed_licenses: Vec<&str> = cleaned_list
+        .split(',')
+        .map(unquote_yaml_scalar)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parsed_licenses.is_empty() {
+        return Err("ci.yml `dependency-review` `allow-licenses` must not be empty".to_string());
+    }
+    for spdx in &parsed_licenses {
+        if !APPROVED_PERMISSIVE_SPDX_LICENSES.contains(spdx) {
+            return Err(format!(
+                "ci.yml `dependency-review` `allow-licenses` contains non-approved or copyleft license `{spdx}`"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_release_workflow(content: &str) -> Result<(), String> {
+    validate_workflow_common("release.yml", content)?;
+
+    if content.contains("crates-io-auth-action") {
+        return Err("release.yml must not reference `rust-lang/crates-io-auth-action`".to_string());
+    }
+
+    // Event-scoped concurrency group prevents workflow_dispatch from colliding with tag push runs
+    let concurrency_group = parse_top_level_concurrency_group(content)
+        .ok_or_else(|| "release.yml missing top-level `concurrency.group`".to_string())?;
+    if concurrency_group != EXPECTED_RELEASE_CONCURRENCY_GROUP {
+        return Err(format!(
+            "release.yml `concurrency.group` must equal `{EXPECTED_RELEASE_CONCURRENCY_GROUP}`, got `{concurrency_group}`"
+        ));
+    }
+
+    let jobs = parse_workflow_jobs(content);
+
+    // 0. verify-release-gate must run full test suite (`cargo test --locked --all-targets`)
+    let gate = jobs
+        .get("verify-release-gate")
+        .ok_or_else(|| "release.yml missing `verify-release-gate` job".to_string())?;
+    let has_full_test_gate = gate.steps.iter().any(|step| {
+        step.if_cond.is_none()
+            && (step.run_inline.as_deref() == Some("cargo test --locked --all-targets")
+                || step
+                    .run_body
+                    .iter()
+                    .any(|l| l.trim() == "cargo test --locked --all-targets"))
+    });
+    if !has_full_test_gate {
+        return Err(
+            "release.yml `verify-release-gate` must unconditionally run `cargo test --locked --all-targets`"
+                .to_string(),
+        );
+    }
+
+    // All three publish/release jobs must enforce exact push tag guard
+    for publish_job_name in ["github-release", "publish-pypi", "publish-crates-io"] {
+        let j = jobs
+            .get(publish_job_name)
+            .ok_or_else(|| format!("release.yml missing `{publish_job_name}` job"))?;
+        if j.if_cond.as_deref() != Some(EXPECTED_RELEASE_TAG_GUARD) {
+            return Err(format!(
+                "release.yml `{publish_job_name}.if` must equal `{EXPECTED_RELEASE_TAG_GUARD}`, got {:?}",
+                j.if_cond
+            ));
+        }
+    }
+
+    // 1. validate-pypi-dists must verify LICENSE-MIT & LICENSE-APACHE without unpinned `pip install twine`
+    let pypi_val = jobs
+        .get("validate-pypi-dists")
+        .ok_or_else(|| "release.yml missing `validate-pypi-dists` job".to_string())?;
+    for bad_pattern in ["pip install", "twine"] {
+        if pypi_val.raw_lines.iter().any(|l| l.contains(bad_pattern)) {
+            return Err(format!(
+                "release.yml `validate-pypi-dists` must not use unpinned `{bad_pattern}`"
+            ));
+        }
+    }
+    for req_lic in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        if !pypi_val.raw_lines.iter().any(|l| l.contains(req_lic)) {
+            return Err(format!(
+                "release.yml `validate-pypi-dists` must verify bundled `{req_lic}`"
+            ));
+        }
+    }
+
+    // 2. github-release must gate on verify-release-gate, build-binaries, AND validate-pypi-dists
+    let gh_release = jobs
+        .get("github-release")
+        .ok_or_else(|| "release.yml missing `github-release` job".to_string())?;
+    for required_need in [
+        "verify-release-gate",
+        "build-binaries",
+        "validate-pypi-dists",
+    ] {
+        if !gh_release.needs.iter().any(|n| n == required_need) {
+            return Err(format!(
+                "release.yml `github-release.needs` missing `{required_need}` (found {:?})",
+                gh_release.needs
+            ));
+        }
+    }
+
+    // 3. publish-crates-io restricted to environment: crates-io + CARGO_REGISTRY_TOKEN + contents: read ONLY (no id-token: write)
+    //    and verifies repository ownership, `/owners` (`xpt0xzv`), and `yanked` on crates.io HTTP 200
+    let crates_io = jobs
+        .get("publish-crates-io")
+        .ok_or_else(|| "release.yml missing `publish-crates-io` job".to_string())?;
+    if crates_io.environment_name.as_deref() != Some("crates-io") {
+        return Err(format!(
+            "release.yml `publish-crates-io` must target `environment: crates-io`, got {:?}",
+            crates_io.environment_name
+        ));
+    }
+    for required_need in ["verify-release-gate", "github-release"] {
+        if !crates_io.needs.iter().any(|n| n == required_need) {
+            return Err(format!(
+                "release.yml `publish-crates-io.needs` missing `{required_need}`"
+            ));
+        }
+    }
+    if crates_io.permissions.contains_key("id-token") {
+        return Err(
+            "release.yml `publish-crates-io` must NOT grant `id-token` permission".to_string(),
+        );
+    }
+    if crates_io.permissions.len() != 1
+        || crates_io.permissions.get("contents").map(String::as_str) != Some("read")
+    {
+        return Err(format!(
+            "release.yml `publish-crates-io.permissions` must be strictly `contents: read`, got {:?}",
+            crates_io.permissions
+        ));
+    }
+    let has_registry_token_binding = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.trim() == "CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}");
+    if !has_registry_token_binding {
+        return Err(
+            "release.yml `publish-crates-io` must bind `CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}`"
+                .to_string(),
+        );
+    }
+    let has_cargo_publish_locked = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains("cargo publish --locked"));
+    if !has_cargo_publish_locked {
+        return Err(
+            "release.yml `publish-crates-io` must invoke `cargo publish --locked`".to_string(),
+        );
+    }
+    let has_crate_metadata_endpoint = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains("https://crates.io/api/v1/crates/svol\""));
+    let has_repo_ownership_check = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains(EXPECTED_REPO_URL) && line.contains("expected_repo"))
+        && crates_io
+            .raw_lines
+            .iter()
+            .any(|line| line.contains("get(\"repository\")"));
+    if !has_crate_metadata_endpoint || !has_repo_ownership_check {
+        return Err(format!(
+            "release.yml `publish-crates-io` must verify `{EXPECTED_REPO_URL}` repository ownership on crates.io HTTP 200"
+        ));
+    }
+
+    let has_owners_endpoint = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains("/api/v1/crates/svol/owners"));
+    let has_owner_login_check = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains(EXPECTED_CRATES_IO_OWNER_LOGIN))
+        && crates_io
+            .raw_lines
+            .iter()
+            .any(|line| line.contains("get(\"kind\")") && line.contains("\"user\""));
+    if !has_owners_endpoint || !has_owner_login_check {
+        return Err(format!(
+            "release.yml `publish-crates-io` must verify `/api/v1/crates/svol/owners` user `{EXPECTED_CRATES_IO_OWNER_LOGIN}` on HTTP 200"
+        ));
+    }
+
+    let has_yanked_check = crates_io
+        .raw_lines
+        .iter()
+        .any(|line| line.contains("get(\"yanked\")"))
+        && crates_io
+            .raw_lines
+            .iter()
+            .any(|line| line.contains("yanked is not False"));
+    if !has_yanked_check {
+        return Err(
+            "release.yml `publish-crates-io` must verify `yanked is False` on crates.io HTTP 200"
+                .to_string(),
+        );
+    }
+
+    // 4. publish-pypi restricted to environment: pypi + validate-pypi-dists & github-release needs
+    let pypi = jobs
+        .get("publish-pypi")
+        .ok_or_else(|| "release.yml missing `publish-pypi` job".to_string())?;
+    if pypi.environment_name.as_deref() != Some("pypi") {
+        return Err(format!(
+            "release.yml `publish-pypi` must target `environment: pypi`, got {:?}",
+            pypi.environment_name
+        ));
+    }
+    for required_need in ["validate-pypi-dists", "github-release"] {
+        if !pypi.needs.iter().any(|n| n == required_need) {
+            return Err(format!(
+                "release.yml `publish-pypi.needs` missing `{required_need}`"
+            ));
+        }
+    }
+
+    // 5. build-wheels must run ARM64 Linux targets on native `ubuntu-24.04-arm`
+    let build_wheels = jobs
+        .get("build-wheels")
+        .ok_or_else(|| "release.yml missing `build-wheels` job".to_string())?;
+    if build_wheels.matrix_includes.len() != 8 {
+        return Err(format!(
+            "release.yml `build-wheels` expected 8 matrix entries, found {}",
+            build_wheels.matrix_includes.len()
+        ));
+    }
+
+    let mut seen_aarch64_linux_targets = Vec::new();
+    for entry in &build_wheels.matrix_includes {
+        let target = entry.get("target").map(String::as_str).unwrap_or("");
+        let os = entry.get("os").map(String::as_str).unwrap_or("");
+        if target.starts_with("aarch64-unknown-linux-") {
+            if os != "ubuntu-24.04-arm" {
+                return Err(format!(
+                    "release.yml `build-wheels` target `{target}` must use `os: ubuntu-24.04-arm`, got `{os}`"
+                ));
+            }
+            seen_aarch64_linux_targets.push(target.to_string());
+        }
+    }
+    seen_aarch64_linux_targets.sort();
+    if seen_aarch64_linux_targets
+        != vec![
+            "aarch64-unknown-linux-gnu".to_string(),
+            "aarch64-unknown-linux-musl".to_string(),
+        ]
+    {
+        return Err(format!(
+            "release.yml `build-wheels` missing expected ARM64 Linux targets, found {seen_aarch64_linux_targets:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+fn validate_security_policy(security_md: &str, version: &str) -> Result<(), String> {
+    if security_md.contains("crates-io-auth-action") {
+        return Err(
+            "SECURITY.md must not claim `crates.io` uses `rust-lang/crates-io-auth-action`"
+                .to_string(),
+        );
+    }
+
+    // Ensure crates.io publishing lines do not falsely claim OIDC / Trusted Publishing
+    let mut found_crates_io_publish_doc = false;
+    for (idx, line) in security_md.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.contains("crates.io") {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("oidc") || lower.contains("trusted publish") {
+                return Err(format!(
+                    "SECURITY.md:{line_no}: false claim that `crates.io` uses OIDC/Trusted Publishing: `{line}`"
+                ));
+            }
+            if line.contains("CARGO_REGISTRY_TOKEN")
+                && line.contains("`crates-io`")
+                && line.contains("contents: read")
+                && line.contains("cargo publish --locked")
+            {
+                found_crates_io_publish_doc = true;
+            }
+        }
+    }
+    if !found_crates_io_publish_doc {
+        return Err(
+            "SECURITY.md must accurately document `crates.io` publishing via `CARGO_REGISTRY_TOKEN`, `crates-io` environment (`contents: read`), and `cargo publish --locked`"
+                .to_string(),
+        );
+    }
+
+    // Supported minor series alignment (e.g. `0.1.0` -> `| \`0.1.x\` | Yes |`)
+    let mut parts = version.split('.');
+    let major = parts.next().unwrap_or("0");
+    let minor = parts.next().unwrap_or("1");
+    let expected_series = format!("`{major}.{minor}.x`");
+    if !security_md.contains(&expected_series) {
+        return Err(format!(
+            "SECURITY.md Supported Versions table missing active series {expected_series}"
+        ));
+    }
+
+    Ok(())
+}
+
+fn find_forbidden_build_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    // (dir_path, is_fuzz_root)
+    let mut stack = vec![(root.to_path_buf(), false)];
+    while let Some((dir, is_fuzz_root)) = stack.pop() {
+        let is_repo_root = dir == root;
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("file_type error: {e}"))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            if file_type.is_dir() {
+                let name_str = name.to_string_lossy();
+                if name_str == ".git"
+                    || name_str == "target"
+                    || name_str.starts_with(".venv")
+                    || (is_fuzz_root && matches!(name_str.as_ref(), "corpus" | "artifacts"))
+                {
+                    continue;
+                }
+                let child_is_fuzz_root = is_repo_root && name_str == "fuzz";
+                stack.push((entry.path(), child_is_fuzz_root));
+            } else if file_type.is_file() && name == "build.rs" {
+                found.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(not(miri))]
+struct TempDirGuard(PathBuf);
+
+#[cfg(not(miri))]
+impl TempDirGuard {
+    fn create_unique(prefix: &str) -> Self {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for nonce in 0u64..10_000 {
+            let candidate = base.join(format!("{prefix}_{pid}_{nonce}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!(
+                    "failed to create atomic temp dir {}: {e}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!("exhausted atomic temp dir nonces for prefix `{prefix}`");
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(not(miri))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads workspace manifests, workflows, and directory tree from host filesystem"
+)]
+fn test_live_repository_release_and_supply_chain_governance() {
+    let root = repo_root();
+
+    // 1. Forbidden build.rs scan across the entire repository tree
+    let build_scripts = find_forbidden_build_rs(&root).expect("repository walk succeeds");
+    assert!(
+        build_scripts.is_empty(),
+        "forbidden build.rs files found: {build_scripts:?}"
+    );
+
+    // 2. Manifests, lockfile, license parity, fail-closed Cargo include allowlist, and CHANGELOG parity
+    let cargo_toml =
+        fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml from repo root");
+    let cargo_lock =
+        fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock from repo root");
+    let pyproject_toml = fs::read_to_string(root.join("pyproject.toml"))
+        .expect("read pyproject.toml from repo root");
+    let changelog =
+        fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md from repo root");
+
+    let verified_version =
+        validate_manifests_and_changelog(&cargo_toml, &cargo_lock, &pyproject_toml, &changelog)
+            .expect("manifest, lockfile, license, and CHANGELOG invariants must hold");
+    assert_eq!(
+        verified_version,
+        env!("CARGO_PKG_VERSION"),
+        "compiled CARGO_PKG_VERSION must match Cargo.toml"
+    );
+
+    // Verify every concrete file referenced in Cargo.toml `include` exists on disk
+    for entry in EXPECTED_CARGO_INCLUDE {
+        let rel = entry.trim_start_matches('/');
+        if let Some(dir_prefix) = rel.strip_suffix("/**") {
+            assert!(
+                root.join(dir_prefix).is_dir(),
+                "included directory `{dir_prefix}` must exist"
+            );
+        } else {
+            assert!(root.join(rel).is_file(), "included file `{rel}` must exist");
+        }
+    }
+
+    // 3. GitHub Actions workflow supply-chain invariants across all `.github/workflows/*.yml`
+    let workflows_dir = root.join(".github").join("workflows");
+    let mut workflow_files = Vec::new();
+    for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
+        let entry = entry.expect("workflow dir entry");
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "yml" | "yaml") {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let wf_content = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            validate_workflow_common(&file_name, &wf_content)
+                .unwrap_or_else(|err| panic!("workflow governance failure: {err}"));
+            if file_name == "ci.yml" {
+                validate_ci_workflow(&wf_content)
+                    .unwrap_or_else(|err| panic!("ci.yml governance failure: {err}"));
+            } else if file_name == "release.yml" {
+                validate_release_workflow(&wf_content)
+                    .unwrap_or_else(|err| panic!("release.yml governance failure: {err}"));
+            }
+            workflow_files.push(file_name);
+        }
+    }
+    workflow_files.sort();
+    for expected_wf in EXPECTED_WORKFLOW_FILES {
+        assert!(
+            workflow_files.iter().any(|f| f == expected_wf),
+            "missing expected workflow `{expected_wf}` in {workflow_files:?}"
+        );
+    }
+
+    // 4. SECURITY.md alignment with release.yml and active version series
+    let security_md =
+        fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md from repo root");
+    validate_security_policy(&security_md, &verified_version)
+        .expect("SECURITY.md must align with release.yml and crate version");
+}
+
+#[test]
+fn test_adversarial_governance_validators_reject_regressions() {
+    let valid_cargo = "\
+[package]\r\n\
+name = \"svol\"\r\n\
+version = \"0.1.0\"\r\n\
+license = \"MIT OR Apache-2.0\"\r\n\
+include = [\r\n\
+    \"/src/**\",\r\n\
+    \"/Cargo.toml\",\r\n\
+    \"/Cargo.lock\",\r\n\
+    \"/README.md\",\r\n\
+    \"/LICENSE-APACHE\",\r\n\
+    \"/LICENSE-MIT\",\r\n\
+    \"/CHANGELOG.md\",\r\n\
+]\r\n\
+[dependencies]\r\n";
+
+    let valid_lock = "\
+version = 4\r\n\
+[[package]]\r\n\
+name = \"svol\"\r\n\
+version = \"0.1.0\"\r\n";
+
+    let valid_py = "\
+[project]\r\n\
+name = \"svol\"\r\n\
+version = \"0.1.0\"\r\n\
+license = { text = \"MIT OR Apache-2.0\" }\r\n\
+dependencies = []\r\n\
+[tool.maturin]\r\n\
+bindings = \"bin\"\r\n\
+strip = true\r\n\
+locked = true\r\n";
+
+    let valid_changelog = "\
+# Changelog\r\n\
+## [0.1.0] - 2026-12-04\r\n\
+[0.1.0]: https://github.com/Xpt0xZv/svol/releases/tag/v0.1.0\r\n";
+
+    assert_eq!(
+        validate_manifests_and_changelog(valid_cargo, valid_lock, valid_py, valid_changelog)
+            .expect("baseline fixtures valid"),
+        "0.1.0"
+    );
+
+    // Version drift between Cargo.toml and pyproject.toml
+    let drifted_py = valid_py.replace("version = \"0.1.0\"", "version = \"0.1.1\"");
+    assert!(validate_manifests_and_changelog(
+        valid_cargo,
+        valid_lock,
+        &drifted_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("version mismatch"));
+
+    // License drift in Cargo.toml or pyproject.toml
+    let drifted_cargo_lic =
+        valid_cargo.replace("license = \"MIT OR Apache-2.0\"", "license = \"MIT\"");
+    assert!(validate_manifests_and_changelog(
+        &drifted_cargo_lic,
+        valid_lock,
+        valid_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("[package].license"));
+    let drifted_py_lic = valid_py.replace(
+        "license = { text = \"MIT OR Apache-2.0\" }",
+        "license = { text = \"Apache-2.0\" }",
+    );
+    assert!(validate_manifests_and_changelog(
+        valid_cargo,
+        valid_lock,
+        &drifted_py_lic,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("[project].license"));
+
+    // CHANGELOG heading drift
+    let drifted_changelog = valid_changelog.replace("## [0.1.0]", "## [0.0.9]");
+    assert!(validate_manifests_and_changelog(
+        valid_cargo,
+        valid_lock,
+        valid_py,
+        &drifted_changelog
+    )
+    .unwrap_err()
+    .contains("CHANGELOG.md missing release heading"));
+
+    // Fail-closed Cargo.toml include allowlist regression (e.g. leaking `/tests/**` or switching to `exclude`)
+    let leaky_include =
+        valid_cargo.replace("\"/CHANGELOG.md\",", "\"/CHANGELOG.md\", \"/tests/**\",");
+    assert!(validate_manifests_and_changelog(
+        &leaky_include,
+        valid_lock,
+        valid_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("include"));
+    let exclude_only = valid_cargo.replace("include = [", "exclude = [");
+    assert!(
+        validate_manifests_and_changelog(&exclude_only, valid_lock, valid_py, valid_changelog)
+            .unwrap_err()
+            .contains("exclude")
+    );
+
+    // External crate smuggled in [dependencies], [dev-dependencies], sub-tables, or Cargo.lock
+    let cargo_with_dep = format!("{valid_cargo}serde = \"1.0\"\n");
+    assert!(validate_manifests_and_changelog(
+        &cargo_with_dep,
+        valid_lock,
+        valid_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("[dependencies]"));
+    let cargo_with_dev_dep = format!("{valid_cargo}\n[dev-dependencies]\nproptest = \"1\"\n");
+    assert!(validate_manifests_and_changelog(
+        &cargo_with_dev_dep,
+        valid_lock,
+        valid_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("dev-dependencies"));
+
+    for subtable_dep in [
+        "[dependencies.serde]\nversion = \"1.0\"\n",
+        "[dev-dependencies.proptest]\nversion = \"1.0\"\n",
+        "[build-dependencies.cc]\nversion = \"1.0\"\n",
+        "[target.'cfg(unix)'.dependencies.libc]\nversion = \"0.2\"\n",
+    ] {
+        let smuggled = format!("{valid_cargo}\n{subtable_dep}");
+        assert!(
+            validate_manifests_and_changelog(&smuggled, valid_lock, valid_py, valid_changelog)
+                .unwrap_err()
+                .contains("forbidden dependency"),
+            "failed to reject sub-table dependency: {subtable_dep}"
+        );
+    }
+
+    let lock_with_dep =
+        format!("{valid_lock}\n[[package]]\nname = \"libc\"\nversion = \"0.2.0\"\n");
+    assert!(validate_manifests_and_changelog(
+        valid_cargo,
+        &lock_with_dep,
+        valid_py,
+        valid_changelog
+    )
+    .unwrap_err()
+    .contains("Cargo.lock"));
+
+    // Workflow adversarial checks: unpinned SHA, uppercase hex SHA, missing persist-credentials,
+    // missing top-level permissions: {}, quoted keys, `- run: |`, `|2`, multiline & unclosed quoted `run:`
+    let valid_wf = r#"name: Sample
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Safe script
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "${REF}"
+"#;
+    validate_workflow_common("sample.yml", valid_wf).expect("baseline workflow valid");
+
+    // Tag ref instead of 40-char lowercase hex SHA
+    let tag_pinned = valid_wf.replace("3d3c42e5aac5ba805825da76410c181273ba90b1", "v7.0.1");
+    assert!(validate_workflow_common("sample.yml", &tag_pinned)
+        .unwrap_err()
+        .contains("40-char lowercase hex"));
+
+    // Quoted `"uses"` key with unpinned ref rejected
+    let quoted_uses = valid_wf.replace(
+        "- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "- \"uses\": actions/checkout@v7.0.1",
+    );
+    assert!(validate_workflow_common("sample.yml", &quoted_uses)
+        .unwrap_err()
+        .contains("40-char lowercase hex"));
+
+    // Quoted `"run"` key with expression interpolation rejected
+    let quoted_run_inj = valid_wf.replace(
+        "        run: |\n          echo \"${REF}\"\n",
+        "        'run': echo ${{ github.ref }}\n",
+    );
+    assert!(validate_workflow_common("sample.yml", &quoted_run_inj)
+        .unwrap_err()
+        .contains("forbidden `${{`"));
+
+    // `- run: |` with script body indented at column 8 (> dash indent 6, == key_col 8) rejected
+    let dash_run_block_inj = valid_wf.replace(
+        "      - name: Safe script\n        env:\n          REF: ${{ github.ref }}\n        run: |\n          echo \"${REF}\"\n",
+        "      - run: |\n        echo ${{ github.event.pull_request.title }}\n",
+    );
+    assert!(validate_workflow_common("sample.yml", &dash_run_block_inj)
+        .unwrap_err()
+        .contains("forbidden `${{`"));
+
+    // Explicit `|2` block indentation indicator rejected when interpolating `${{`
+    let numbered_block_inj = valid_wf.replace(
+        "        run: |\n          echo \"${REF}\"\n",
+        "        run: |2\n          echo ${{ github.ref }}\n",
+    );
+    assert!(validate_workflow_common("sample.yml", &numbered_block_inj)
+        .unwrap_err()
+        .contains("forbidden `${{`"));
+
+    // Multiline double-quoted `run:` scalar with `${{` on continuation line rejected
+    let multiline_quoted_inj = valid_wf.replace(
+        "        run: |\n          echo \"${REF}\"\n",
+        "        run: \"echo hello\n          ${{ github.event.issue.title }}\"\n",
+    );
+    assert!(
+        validate_workflow_common("sample.yml", &multiline_quoted_inj)
+            .unwrap_err()
+            .contains("forbidden `${{`")
+    );
+
+    // Unclosed multiline quoted `run:` scalar rejected at EOF
+    let unclosed_quoted_run = valid_wf.replace(
+        "        run: |\n          echo \"${REF}\"\n",
+        "        run: \"echo unclosed\n          echo still_open\n",
+    );
+    assert!(validate_workflow_common("sample.yml", &unclosed_quoted_run)
+        .unwrap_err()
+        .contains("unclosed multiline quoted `run:`"));
+
+    // Uppercase hex SHA rejected
+    let upper_sha = valid_wf.replace(
+        "3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "3D3C42E5AAC5BA805825DA76410C181273BA90B1",
+    );
+    assert!(validate_workflow_common("sample.yml", &upper_sha)
+        .unwrap_err()
+        .contains("40-char lowercase hex"));
+
+    // Missing persist-credentials: false on actions/checkout
+    let no_persist = valid_wf.replace("          persist-credentials: false\n", "");
+    assert!(validate_workflow_common("sample.yml", &no_persist)
+        .unwrap_err()
+        .contains("persist-credentials: false"));
+
+    // Missing top-level permissions: {}
+    let write_all_perms = valid_wf.replace("permissions: {}", "\"permissions\": write-all");
+    assert!(validate_workflow_common("sample.yml", &write_all_perms)
+        .unwrap_err()
+        .contains("permissions"));
+
+    // Expression injection inside multiline `run: |`
+    let multiline_inj = valid_wf.replace("echo \"${REF}\"", "echo \"${{ github.ref }}\"");
+    assert!(validate_workflow_common("sample.yml", &multiline_inj)
+        .unwrap_err()
+        .contains("forbidden `${{`"));
+
+    // Expression injection on continuation line of plain `run:` scalar (no `|`)
+    let plain_continuation_inj = valid_wf.replace(
+        "        run: |\n          echo \"${REF}\"\n",
+        "        run: echo safe\n          echo ${{ github.event.head_commit.message }}\n",
+    );
+    assert!(
+        validate_workflow_common("sample.yml", &plain_continuation_inj)
+            .unwrap_err()
+            .contains("forbidden `${{`")
+    );
+
+    // CI & Release workflow regressions + atomic temp_dir find_forbidden_build_rs pruning check
+    #[cfg(not(miri))]
+    {
+        let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+
+        // Regression: omitting SECURITY.md from code_changed regex
+        let narrow_ci_regex = ci_yml.replace("|SECURITY\\.md$", "");
+        assert!(validate_ci_workflow(&narrow_ci_regex)
+            .unwrap_err()
+            .contains("SECURITY\\.md$"));
+
+        // Regression: gating release_governance test behind code_changed == 'true'
+        let gated_gov_step = ci_yml
+            .replace(
+                "      - name: Run release governance invariants\n        run: cargo test --locked --test release_governance",
+                "      - name: Run release governance invariants\n        if: steps.changes.outputs.code_changed == 'true'\n        run: cargo test --locked --test release_governance",
+            )
+            .replace(
+                "      - name: Run release governance invariants\r\n        run: cargo test --locked --test release_governance",
+                "      - name: Run release governance invariants\r\n        if: steps.changes.outputs.code_changed == 'true'\r\n        run: cargo test --locked --test release_governance",
+            );
+        assert!(validate_ci_workflow(&gated_gov_step)
+            .unwrap_err()
+            .contains("release_governance"));
+
+        // Regression: copyleft licenses added to dependency-review `allow-licenses` or replacing with `deny-licenses`
+        for copyleft in ["GPL-3.0", "AGPL-3.0", "LGPL-2.1", "MPL-2.0"] {
+            let copyleft_ci = ci_yml.replace(
+                "allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0",
+                &format!("allow-licenses: MIT, Apache-2.0, {copyleft}"),
+            );
+            assert!(
+                validate_ci_workflow(&copyleft_ci)
+                    .unwrap_err()
+                    .contains("allow-licenses"),
+                "failed to reject copyleft license `{copyleft}`"
+            );
+        }
+        let deny_only_ci = ci_yml.replace(
+            "allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0",
+            "deny-licenses: GPL-3.0, AGPL-3.0",
+        );
+        assert!(validate_ci_workflow(&deny_only_ci)
+            .unwrap_err()
+            .contains("allow-licenses"));
+
+        let release_yml =
+            fs::read_to_string(repo_root().join(".github/workflows/release.yml")).unwrap();
+
+        // Regression: non-event-scoped concurrency group
+        let bad_concurrency = release_yml.replace(
+            "group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}",
+            "group: ${{ github.workflow }}-${{ github.ref }}",
+        );
+        assert!(validate_release_workflow(&bad_concurrency)
+            .unwrap_err()
+            .contains("concurrency.group"));
+
+        // Regression: removing tag push guard on github-release
+        let missing_tag_guard = release_yml.replacen(
+            "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            "if: startsWith(github.ref, 'refs/tags/v')",
+            1,
+        );
+        assert!(validate_release_workflow(&missing_tag_guard)
+            .unwrap_err()
+            .contains("github-release.if"));
+
+        // Regression: removing cargo test --locked --all-targets from verify-release-gate
+        let missing_test_gate = release_yml.replace(
+            "cargo test --locked --all-targets",
+            "cargo check --locked --all-targets",
+        );
+        assert!(validate_release_workflow(&missing_test_gate)
+            .unwrap_err()
+            .contains("cargo test --locked --all-targets"));
+
+        // Regression: missing LICENSE-APACHE check in validate-pypi-dists
+        let missing_lic_check = release_yml.replace("\"LICENSE-APACHE\"", "\"README.md\"");
+        assert!(validate_release_workflow(&missing_lic_check)
+            .unwrap_err()
+            .contains("LICENSE-APACHE"));
+
+        // Regression: removing repository ownership, `/owners` (`xpt0xzv`), or `yanked` verification on crates.io HTTP 200
+        let missing_repo_check =
+            release_yml.replace("crate_obj.get(\"repository\")", "crate_obj.get(\"name\")");
+        assert!(validate_release_workflow(&missing_repo_check)
+            .unwrap_err()
+            .contains("repository ownership"));
+
+        let missing_owners_check = release_yml.replace("xpt0xzv", "other-user");
+        assert!(validate_release_workflow(&missing_owners_check)
+            .unwrap_err()
+            .contains("/api/v1/crates/svol/owners"));
+
+        let missing_yanked_check = release_yml.replace("yanked is not False", "yanked is not None");
+        assert!(validate_release_workflow(&missing_yanked_check)
+            .unwrap_err()
+            .contains("yanked"));
+
+        // Regression: dropping validate-pypi-dists from github-release needs
+        let missing_pypi_gate = release_yml.replace(
+            "needs: [verify-release-gate, build-binaries, validate-pypi-dists]",
+            "needs: [verify-release-gate, build-binaries]",
+        );
+        assert!(validate_release_workflow(&missing_pypi_gate)
+            .unwrap_err()
+            .contains("validate-pypi-dists"));
+
+        // Regression: adding id-token: write to publish-crates-io
+        let crates_io_id_token = release_yml.replace(
+            "    environment:\n      name: crates-io\n      url: https://crates.io/crates/svol\n    permissions:\n      contents: read",
+            "    environment:\n      name: crates-io\n      url: https://crates.io/crates/svol\n    permissions:\n      contents: read\n      id-token: write",
+        ).replace(
+            "    environment:\r\n      name: crates-io\r\n      url: https://crates.io/crates/svol\r\n    permissions:\r\n      contents: read",
+            "    environment:\r\n      name: crates-io\r\n      url: https://crates.io/crates/svol\r\n    permissions:\r\n      contents: read\r\n      id-token: write",
+        );
+        assert!(validate_release_workflow(&crates_io_id_token)
+            .unwrap_err()
+            .contains("id-token"));
+
+        // Regression: reverting ARM64 wheel runner to ubuntu-latest
+        let wrong_arm_runner = release_yml.replace("os: ubuntu-24.04-arm", "os: ubuntu-latest");
+        assert!(validate_release_workflow(&wrong_arm_runner)
+            .unwrap_err()
+            .contains("ubuntu-24.04-arm"));
+
+        // Verify find_forbidden_build_rs skips .git, target, .venv*, fuzz/corpus, and fuzz/artifacts
+        // using atomic fs::create_dir with nonce retry
+        let tmp_guard = TempDirGuard::create_unique("svol_gov_walk");
+        let tmp = tmp_guard.path();
+        for skipped_dir in [
+            ".git",
+            "target",
+            ".venv",
+            ".venv-twine",
+            "fuzz/corpus",
+            "fuzz/artifacts",
+        ] {
+            let dir_path = tmp.join(skipped_dir);
+            fs::create_dir_all(&dir_path).unwrap();
+            fs::write(dir_path.join("build.rs"), b"fn main() {}\n").unwrap();
+        }
+        assert!(
+            find_forbidden_build_rs(tmp).unwrap().is_empty(),
+            "pruned directories must not report build.rs"
+        );
+        let live_fuzz_build = tmp.join("fuzz").join("build.rs");
+        fs::write(&live_fuzz_build, b"fn main() {}\n").unwrap();
+        assert_eq!(find_forbidden_build_rs(tmp).unwrap(), vec![live_fuzz_build]);
+    }
+
+    // SECURITY.md regressions
+    let valid_sec = "\
+| `0.1.x` | Yes |\n\
+- Package publishing to PyPI (`pypa/gh-action-pypi-publish`) uses secretless OIDC Trusted Publishing.\n\
+- Package publishing to `crates.io` (`cargo publish --locked`) is restricted to the protected `crates-io` GitHub environment (`permissions: contents: read`) using an environment-scoped `CARGO_REGISTRY_TOKEN` secret.\n";
+    validate_security_policy(valid_sec, "0.1.0").expect("valid SECURITY.md fixture");
+
+    let sec_false_action = format!("{valid_sec}\nUses `rust-lang/crates-io-auth-action`.\n");
+    assert!(validate_security_policy(&sec_false_action, "0.1.0")
+        .unwrap_err()
+        .contains("crates-io-auth-action"));
+
+    let sec_false_oidc =
+        "- Package publishing to PyPI and `crates.io` uses secretless OIDC Trusted Publishing in `crates-io` (`contents: read`, `CARGO_REGISTRY_TOKEN`, `cargo publish --locked`).\n| `0.1.x` | Yes |\n";
+    assert!(validate_security_policy(sec_false_oidc, "0.1.0")
+        .unwrap_err()
+        .contains("OIDC/Trusted Publishing"));
+}

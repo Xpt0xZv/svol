@@ -9,7 +9,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 env:
@@ -44,7 +44,7 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -n "$(find . -name 'build.rs' -not -path '*/target/*' -print)" ]]; then
+          if [[ -n "$(find . \( -name .git -o -name target \) -prune -o -name 'build.rs' -print)" ]]; then
             echo "::error::Forbidden build.rs detected"
             exit 1
           fi
@@ -76,6 +76,9 @@ jobs:
           fi
           echo "version=${cargo_ver}" >> "${GITHUB_OUTPUT}"
           echo "OK: Verified svol v${cargo_ver} (event=${EVENT_NAME}, ref=${REF})"
+
+      - name: Run full test suite and release governance checks
+        run: cargo test --locked --all-targets
 
       - name: Dry-run crates.io package verification
         run: cargo publish --dry-run --locked
@@ -193,13 +196,13 @@ jobs:
             os: ubuntu-latest
             manylinux: "2_17"
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             manylinux: "2_17"
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             manylinux: musllinux_1_2
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             manylinux: musllinux_1_2
           - target: x86_64-apple-darwin
             os: macos-latest
@@ -273,8 +276,8 @@ jobs:
           if-no-files-found: error
 
   validate-pypi-dists:
-    name: Validate PyPI Distributions (twine check --strict)
-    needs: [build-wheels, build-sdist]
+    name: Validate PyPI Distributions
+    needs: [verify-release-gate, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -287,26 +290,152 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify distribution count and run twine check --strict
+      - name: Verify wheel and sdist counts, metadata, and bundled licenses
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.verify-release-gate.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sdists=(dist/*.tar.gz)
-          ls -lh dist/
-          if [[ "${#wheels[@]}" -ne 8 || "${#sdists[@]}" -ne 1 ]]; then
-            echo "::error::Expected 8 wheels and 1 sdist, got ${#wheels[@]} wheels and ${#sdists[@]} sdists"
-            exit 1
-          fi
-          python3 -m venv .venv-twine
-          .venv-twine/bin/python -m pip install --disable-pip-version-check --quiet twine
-          .venv-twine/bin/twine check --strict dist/*.whl dist/*.tar.gz
+          python3 - <<'PY'
+          import csv
+          import email.parser
+          import os
+          import pathlib
+          import tarfile
+          import zipfile
+
+          expected_ver = os.environ["EXPECTED_VERSION"].strip()
+          if not expected_ver:
+              raise SystemExit("::error::EXPECTED_VERSION is empty")
+
+          dist_dir = pathlib.Path("dist")
+          if not dist_dir.is_dir():
+              raise SystemExit("::error::dist/ directory does not exist")
+
+          wheels = sorted(dist_dir.glob("*.whl"))
+          sdists = sorted(dist_dir.glob("*.tar.gz"))
+          all_files = sorted(dist_dir.iterdir())
+          for item in all_files:
+              print(f"  {item.name} ({item.stat().st_size} bytes)")
+
+          if len(wheels) != 8 or len(sdists) != 1 or len(all_files) != 9:
+              raise SystemExit(
+                  f"::error::Expected 8 wheels and 1 sdist (9 files), got "
+                  f"{len(wheels)} wheels, {len(sdists)} sdists, {len(all_files)} total"
+              )
+
+          def verify_metadata(raw_bytes: bytes, label: str) -> None:
+              text = raw_bytes.decode("utf-8")
+              msg = email.parser.Parser().parsestr(text)
+              if msg.defects:
+                  raise SystemExit(f"::error::{label}: malformed RFC822 metadata headers")
+              if not (msg.get("Metadata-Version") or "").strip():
+                  raise SystemExit(f"::error::{label}: missing Metadata-Version")
+              name = (msg.get("Name") or "").strip()
+              if name != "svol":
+                  raise SystemExit(f"::error::{label}: expected Name 'svol', got {name!r}")
+              ver = (msg.get("Version") or "").strip()
+              if ver != expected_ver:
+                  raise SystemExit(
+                      f"::error::{label}: expected Version {expected_ver!r}, got {ver!r}"
+                  )
+              lic_expr = (msg.get("License-Expression") or msg.get("License") or "").strip()
+              if lic_expr != "MIT OR Apache-2.0":
+                  raise SystemExit(
+                      f"::error::{label}: expected license 'MIT OR Apache-2.0', got {lic_expr!r}"
+                  )
+              dct_raw = (msg.get("Description-Content-Type") or "").strip()
+              dct_media = dct_raw.split(";", 1)[0].strip().lower()
+              if dct_media != "text/markdown":
+                  raise SystemExit(
+                      f"::error::{label}: expected Description-Content-Type 'text/markdown', got {dct_raw!r}"
+                  )
+              payload = msg.get_payload()
+              body = payload if isinstance(payload, str) else ""
+              if not body.strip():
+                  body = msg.get("Description") or ""
+              if not body.strip():
+                  raise SystemExit(f"::error::{label}: empty description body")
+
+          dist_info = f"svol-{expected_ver}.dist-info"
+          for whl in wheels:
+              if not whl.name.startswith(f"svol-{expected_ver}-"):
+                  raise SystemExit(f"::error::Unexpected wheel filename: {whl.name}")
+              with zipfile.ZipFile(whl, "r") as zf:
+                  bad_member = zf.testzip()
+                  if bad_member is not None:
+                      raise SystemExit(f"::error::{whl.name}: corrupt zip member {bad_member!r}")
+                  infos = zf.infolist()
+                  names = set(zf.namelist())
+                  if len(infos) != len(names):
+                      raise SystemExit(f"::error::{whl.name}: duplicate zip entries detected")
+                  for member_name in names:
+                      parts = pathlib.PurePosixPath(member_name).parts
+                      if "\\" in member_name or member_name.startswith("/") or ".." in parts:
+                          raise SystemExit(f"::error::{whl.name}: unsafe zip path {member_name!r}")
+                  for req in ("METADATA", "WHEEL", "RECORD"):
+                      req_path = f"{dist_info}/{req}"
+                      if req_path not in names:
+                          raise SystemExit(f"::error::{whl.name}: missing {req_path}")
+                  verify_metadata(zf.read(f"{dist_info}/METADATA"), f"{whl.name}:METADATA")
+                  wheel_msg = email.parser.Parser().parsestr(
+                      zf.read(f"{dist_info}/WHEEL").decode("utf-8")
+                  )
+                  if wheel_msg.defects or not (wheel_msg.get("Wheel-Version") or "").strip():
+                      raise SystemExit(f"::error::{whl.name}: invalid WHEEL metadata")
+                  record_rows = list(
+                      csv.reader(zf.read(f"{dist_info}/RECORD").decode("utf-8").splitlines())
+                  )
+                  record_paths = {row[0] for row in record_rows if row}
+                  file_names = {n for n in names if not n.endswith("/")}
+                  if not record_paths or not file_names.issubset(record_paths):
+                      raise SystemExit(f"::error::{whl.name}: incomplete RECORD manifest")
+                  for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
+                      lic_matches = [
+                          n for n in names
+                          if n.startswith(f"{dist_info}/")
+                          and (n == f"{dist_info}/{lic}" or n.endswith(f"/{lic}"))
+                      ]
+                      if not lic_matches or not zf.read(lic_matches[0]).strip():
+                          raise SystemExit(f"::error::{whl.name}: missing or empty bundled {lic}")
+
+          sdist = sdists[0]
+          if sdist.name != f"svol-{expected_ver}.tar.gz":
+              raise SystemExit(f"::error::Unexpected sdist filename: {sdist.name}")
+          sdist_prefix = f"svol-{expected_ver}"
+          with tarfile.open(sdist, "r:gz") as tf:
+              members = tf.getmembers()
+              for m in members:
+                  parts = pathlib.PurePosixPath(m.name).parts
+                  if "\\" in m.name or m.name.startswith("/") or ".." in parts:
+                      raise SystemExit(f"::error::{sdist.name}: unsafe tar path {m.name!r}")
+                  if not (m.isfile() or m.isdir()):
+                      raise SystemExit(
+                          f"::error::{sdist.name}: disallowed non-regular tar member {m.name!r}"
+                      )
+              files = {m.name: m for m in members if m.isfile()}
+              pkg_info_path = f"{sdist_prefix}/PKG-INFO"
+              if pkg_info_path not in files:
+                  raise SystemExit(f"::error::{sdist.name}: missing {pkg_info_path}")
+              pkg_info_f = tf.extractfile(files[pkg_info_path])
+              assert pkg_info_f is not None
+              verify_metadata(pkg_info_f.read(), f"{sdist.name}:PKG-INFO")
+              for lic in ("LICENSE-MIT", "LICENSE-APACHE"):
+                  lic_path = f"{sdist_prefix}/{lic}"
+                  if lic_path not in files:
+                      raise SystemExit(f"::error::{sdist.name}: missing bundled {lic_path}")
+                  lic_f = tf.extractfile(files[lic_path])
+                  assert lic_f is not None
+                  if not lic_f.read().strip():
+                      raise SystemExit(f"::error::{sdist.name}: empty bundled {lic_path}")
+
+          print(f"OK: Verified 8 wheels and 1 sdist for svol v{expected_ver}.")
+          PY
 
   github-release:
     name: Attest SLSA Provenance & Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-binaries]
+    needs: [verify-release-gate, build-binaries, validate-pypi-dists]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -327,6 +456,12 @@ jobs:
           set -euo pipefail
           cd release-assets
           sha256sum svol-* | sort -k2 > SHA256SUMS
+          line_count=$(wc -l < SHA256SUMS | tr -d ' ')
+          if [[ "${line_count}" -ne 8 ]]; then
+            echo "::error::Expected 8 release archive checksums in SHA256SUMS, found ${line_count}"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest SLSA Build Provenance
@@ -355,6 +490,7 @@ jobs:
       name: pypi
       url: https://pypi.org/p/svol
     permissions:
+      contents: read
       id-token: write
       attestations: write
     steps:
@@ -365,6 +501,24 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Verify distribution count before attestation and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          sdists=(dist/*.tar.gz)
+          all_files=(dist/*)
+          if [[ "${#wheels[@]}" -ne 8 || "${#sdists[@]}" -ne 1 || "${#all_files[@]}" -ne 9 ]]; then
+            echo "::error::Expected 8 wheels and 1 sdist (9 files) in dist/, got ${#wheels[@]} wheels, ${#sdists[@]} sdists, ${#all_files[@]} total"
+            exit 1
+          fi
+
+      - name: Attest SLSA Build Provenance for Python distributions
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
       - name: Publish distributions to PyPI via OIDC
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
@@ -372,7 +526,7 @@ jobs:
           attestations: true
 
   publish-crates-io:
-    name: Publish to crates.io (Trusted Publisher OIDC)
+    name: Publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify-release-gate, github-release]
     runs-on: ubuntu-latest
@@ -382,7 +536,6 @@ jobs:
       url: https://crates.io/crates/svol
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -394,19 +547,15 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Authenticate with crates.io via OIDC
-        id: auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
       - name: Publish crate to crates.io
         shell: bash
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           EXPECTED_VERSION: ${{ needs.verify-release-gate.outputs.version }}
         run: |
           set -euo pipefail
           if [[ -z "${CARGO_REGISTRY_TOKEN}" ]]; then
-            echo "::error::crates.io OIDC authentication returned an empty token"
+            echo "::error::CARGO_REGISTRY_TOKEN is not configured in the 'crates-io' environment."
             exit 1
           fi
           cargo_ver=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"])')
@@ -414,22 +563,87 @@ jobs:
             echo "::error::Unexpected crate version '${cargo_ver}' (expected '${EXPECTED_VERSION}')"
             exit 1
           fi
-          api_url="https://crates.io/api/v1/crates/svol/${cargo_ver}"
-          resp_file="$(mktemp)"
-          trap 'rm -f "${resp_file}"' EXIT
+          ver_api_url="https://crates.io/api/v1/crates/svol/${cargo_ver}"
+          crate_api_url="https://crates.io/api/v1/crates/svol"
+          owners_api_url="https://crates.io/api/v1/crates/svol/owners"
+          user_agent="svol-release-workflow/${cargo_ver} (https://github.com/Xpt0xZv/svol)"
+          ver_resp_file="$(mktemp)"
+          crate_resp_file="$(mktemp)"
+          owners_resp_file="$(mktemp)"
+          trap 'rm -f "${ver_resp_file}" "${crate_resp_file}" "${owners_resp_file}"' EXIT
           http_code=$(curl -sS --retry 3 --retry-delay 2 --max-time 15 \
-            -H "User-Agent: svol-release-workflow/${cargo_ver} (https://github.com/Xpt0xZv/svol)" \
-            -o "${resp_file}" \
+            -H "User-Agent: ${user_agent}" \
+            -o "${ver_resp_file}" \
             -w "%{http_code}" \
-            "${api_url}")
+            "${ver_api_url}")
           if [[ "${http_code}" == "200" ]]; then
-            python3 -c 'import json, pathlib, sys; data = json.loads(pathlib.Path(sys.argv[2]).read_text()); assert data.get("version", {}).get("num") == sys.argv[1], f"Mismatched version payload: {data}"' "${cargo_ver}" "${resp_file}"
-            echo "::notice::svol v${cargo_ver} is already published on crates.io (initial crate bootstrap); OIDC authentication succeeded cleanly."
+            crate_http_code=$(curl -sS --retry 3 --retry-delay 2 --max-time 15 \
+              -H "User-Agent: ${user_agent}" \
+              -o "${crate_resp_file}" \
+              -w "%{http_code}" \
+              "${crate_api_url}")
+            if [[ "${crate_http_code}" != "200" ]]; then
+              echo "::error::Unexpected HTTP ${crate_http_code} querying ${crate_api_url}"
+              exit 1
+            fi
+            owners_http_code=$(curl -sS --retry 3 --retry-delay 2 --max-time 15 \
+              -H "User-Agent: ${user_agent}" \
+              -o "${owners_resp_file}" \
+              -w "%{http_code}" \
+              "${owners_api_url}")
+            if [[ "${owners_http_code}" != "200" ]]; then
+              echo "::error::Unexpected HTTP ${owners_http_code} querying ${owners_api_url}"
+              exit 1
+            fi
+            python3 - "${cargo_ver}" "${ver_resp_file}" "${crate_resp_file}" "${owners_resp_file}" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          expected_ver = sys.argv[1]
+          expected_repo = "https://github.com/Xpt0xZv/svol"
+          ver_data = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          crate_data = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+          owners_data = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))
+
+          version_obj = ver_data.get("version") if isinstance(ver_data, dict) else None
+          actual_ver = version_obj.get("num") if isinstance(version_obj, dict) else None
+          yanked = version_obj.get("yanked") if isinstance(version_obj, dict) else None
+
+          crate_obj = crate_data.get("crate") if isinstance(crate_data, dict) else None
+          actual_repo = crate_obj.get("repository") if isinstance(crate_obj, dict) else None
+
+          users_raw = owners_data.get("users") if isinstance(owners_data, dict) else None
+          users_list = users_raw if isinstance(users_raw, list) else []
+          owner_verified = any(
+              isinstance(u, dict)
+              and u.get("kind") == "user"
+              and str(u.get("login", "")).lower() == "xpt0xzv"
+              for u in users_list
+          )
+
+          if (
+              actual_ver != expected_ver
+              or yanked is not False
+              or actual_repo != expected_repo
+              or not owner_verified
+          ):
+              safe_repo = ascii(str(actual_repo)[:200])
+              safe_ver = ascii(str(actual_ver)[:64])
+              safe_yanked = ascii(yanked)
+              raise SystemExit(
+                  f"::error::crates.io ownership/version verification failed for 'svol': "
+                  f"owner_verified={owner_verified}, yanked={safe_yanked} (expected False), "
+                  f"crate.repository={safe_repo} (expected {expected_repo!r}), "
+                  f"version.num={safe_ver} (expected {expected_ver!r})"
+              )
+          PY
+            echo "::notice::svol v${cargo_ver} is already published on crates.io (OAuth owner verified); skipping duplicate publish."
             exit 0
           elif [[ "${http_code}" == "404" ]]; then
             echo "svol v${cargo_ver} is not yet published on crates.io (HTTP 404); running cargo publish --locked..."
             cargo publish --locked
           else
-            echo "::error::Unexpected HTTP ${http_code} querying ${api_url}"
+            echo "::error::Unexpected HTTP ${http_code} querying ${ver_api_url}"
             exit 1
           fi

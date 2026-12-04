@@ -15,7 +15,15 @@ categories = [
     "parser-implementations",
     "text-processing",
 ]
-exclude = ["fuzz", ".github", ".idea", ".agents"]
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/CHANGELOG.md",
+]
 
 [workspace]
 exclude = ["fuzz"]
