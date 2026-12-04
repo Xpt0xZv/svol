@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ const EXPECTED_CARGO_INCLUDE: &[&str] = &[
 ];
 
 const EXPECTED_WORKFLOW_FILES: &[&str] = &["ci.yml", "codeql.yml", "release.yml", "scorecard.yml"];
+const EXPECTED_DEPENDABOT_ECOSYSTEMS: &[&str] = &["cargo", "github-actions"];
 
 const EXPECTED_CI_CODE_CHANGED_TOKENS: &[&str] = &[
     "src/",
@@ -1692,6 +1693,960 @@ fn validate_security_policy(security_md: &str, version: &str) -> Result<(), Stri
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct DependabotGroup {
+    saw_patterns: bool,
+    pattern_count: usize,
+    has_wildcard_pattern: bool,
+    has_wildcard_exclude: bool,
+}
+
+#[derive(Debug)]
+enum DependabotGroupSub {
+    None,
+    Patterns { seq_indent: Option<usize> },
+    ExcludePatterns { seq_indent: Option<usize> },
+    Other { sub_indent: Option<usize> },
+}
+
+#[derive(Debug)]
+enum DependabotEntrySub {
+    None,
+    Schedule {
+        sub_indent: Option<usize>,
+        saw_any_key: bool,
+    },
+    Cooldown {
+        sub_indent: Option<usize>,
+        saw_any_key: bool,
+    },
+    Groups {
+        group_indent: Option<usize>,
+        prop_indent: Option<usize>,
+        seen_names: BTreeSet<String>,
+        current_group: Option<(String, usize, DependabotGroup)>,
+        group_sub: DependabotGroupSub,
+    },
+    Other,
+}
+
+#[derive(Debug)]
+struct DependabotUpdateEntry {
+    start_line: usize,
+    map_indent: Option<usize>,
+    ecosystem: Option<String>,
+    directory: Option<String>,
+    saw_schedule: bool,
+    schedule_interval: Option<String>,
+    saw_cooldown: bool,
+    cooldown_default_days: Option<i64>,
+    saw_groups: bool,
+    groups: Vec<DependabotGroup>,
+    sub: DependabotEntrySub,
+}
+
+impl DependabotUpdateEntry {
+    fn new(start_line: usize) -> Self {
+        Self {
+            start_line,
+            map_indent: None,
+            ecosystem: None,
+            directory: None,
+            saw_schedule: false,
+            schedule_interval: None,
+            saw_cooldown: false,
+            cooldown_default_days: None,
+            saw_groups: false,
+            groups: Vec::new(),
+            sub: DependabotEntrySub::None,
+        }
+    }
+}
+
+fn parse_clean_yaml_scalar(raw: &str, line_no: usize) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    match detect_unclosed_yaml_quote(trimmed) {
+        Ok(Some(_)) => {
+            return Err(format!(
+                "dependabot.yml:{line_no}: unclosed quoted YAML scalar `{trimmed}`"
+            ));
+        }
+        Err(msg) => {
+            return Err(format!("dependabot.yml:{line_no}: {msg} in `{trimmed}`"));
+        }
+        Ok(None) => {}
+    }
+    if !trimmed.starts_with('"')
+        && !trimmed.starts_with('\'')
+        && (trimmed.starts_with('*') || trimmed.starts_with('&') || trimmed.starts_with('!'))
+    {
+        return Err(format!(
+            "dependabot.yml:{line_no}: YAML anchors, aliases, tags, or unquoted `{trimmed}` are forbidden"
+        ));
+    }
+    Ok(unquote_yaml_scalar(trimmed))
+}
+
+fn parse_yaml_int(raw: &str, field: &str, line_no: usize) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        return Err(format!(
+            "dependabot.yml:{line_no}: `{field}` must be an unquoted integer, got `{trimmed}`"
+        ));
+    }
+    trimmed.parse::<i64>().map_err(|_| {
+        format!("dependabot.yml:{line_no}: `{field}` must be an integer, got `{trimmed}`")
+    })
+}
+
+fn parse_strict_yaml_flow_list(val: &str, line_no: usize) -> Result<Vec<String>, String> {
+    let inner = val
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("dependabot.yml:{line_no}: expected `[...]` list, got `{val}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = inner.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b',' {
+            let raw_elem = inner[start..i].trim();
+            if raw_elem.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: empty element in flow sequence `{val}`"
+                ));
+            }
+            let parsed = parse_clean_yaml_scalar(raw_elem, line_no)?;
+            if parsed.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: empty string in flow sequence `{val}`"
+                ));
+            }
+            items.push(parsed.to_string());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if in_double || in_single {
+        return Err(format!(
+            "dependabot.yml:{line_no}: unclosed quote in flow sequence `{val}`"
+        ));
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        let parsed = parse_clean_yaml_scalar(tail, line_no)?;
+        if parsed.is_empty() {
+            return Err(format!(
+                "dependabot.yml:{line_no}: empty string in flow sequence `{val}`"
+            ));
+        }
+        items.push(parsed.to_string());
+    }
+    Ok(items)
+}
+
+fn finalize_dependabot_entry_sub(
+    entry: &mut DependabotUpdateEntry,
+    line_no: usize,
+) -> Result<(), String> {
+    match std::mem::replace(&mut entry.sub, DependabotEntrySub::None) {
+        DependabotEntrySub::None | DependabotEntrySub::Other => Ok(()),
+        DependabotEntrySub::Schedule { saw_any_key, .. } => {
+            if !saw_any_key {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: empty `schedule:` mapping"
+                ));
+            }
+            Ok(())
+        }
+        DependabotEntrySub::Cooldown { saw_any_key, .. } => {
+            if !saw_any_key {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: empty `cooldown:` mapping"
+                ));
+            }
+            Ok(())
+        }
+        DependabotEntrySub::Groups {
+            current_group,
+            group_sub,
+            ..
+        } => {
+            let Some((grp_name, grp_line, grp)) = current_group else {
+                return Err(format!("dependabot.yml:{line_no}: empty `groups:` mapping"));
+            };
+            if matches!(group_sub, DependabotGroupSub::Patterns { .. }) && grp.pattern_count == 0 {
+                return Err(format!(
+                    "dependabot.yml:{grp_line}: group `{grp_name}` has empty `patterns:` sequence"
+                ));
+            }
+            if grp.has_wildcard_exclude {
+                return Err(format!(
+                    "dependabot.yml:{grp_line}: group `{grp_name}` `exclude-patterns` must not contain `\"*\"`"
+                ));
+            }
+            entry.groups.push(grp);
+            Ok(())
+        }
+    }
+}
+
+fn process_dependabot_entry_key(
+    entry: &mut DependabotUpdateEntry,
+    clean: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    if clean == "-" || clean.starts_with("- ") {
+        return Err(format!(
+            "dependabot.yml:{line_no}: unexpected sequence item `{clean}` inside update mapping"
+        ));
+    }
+    let Some((raw_key, raw_val)) = clean.split_once(':') else {
+        return Err(format!(
+            "dependabot.yml:{line_no}: expected `key: value` in update entry, got `{clean}`"
+        ));
+    };
+    let key = parse_clean_yaml_scalar(raw_key, line_no)?;
+    if key.is_empty() || key == "<<" {
+        return Err(format!(
+            "dependabot.yml:{line_no}: invalid or forbidden key `{raw_key}` in update entry"
+        ));
+    }
+    let val = raw_val.trim();
+    match key {
+        "package-ecosystem" => {
+            if entry.ecosystem.is_some() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: duplicate `package-ecosystem` key in update entry"
+                ));
+            }
+            if val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `package-ecosystem` value must not be empty"
+                ));
+            }
+            let eco = parse_clean_yaml_scalar(val, line_no)?;
+            if eco.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `package-ecosystem` must not be empty"
+                ));
+            }
+            entry.ecosystem = Some(eco.to_string());
+        }
+        "directory" => {
+            if entry.directory.is_some() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: duplicate `directory` key in update entry"
+                ));
+            }
+            if val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `directory` value must not be empty"
+                ));
+            }
+            let dir = parse_clean_yaml_scalar(val, line_no)?;
+            entry.directory = Some(dir.to_string());
+        }
+        "directories" => {
+            return Err(format!(
+                "dependabot.yml:{line_no}: `directories` list is forbidden; use `directory: \"/\"`"
+            ));
+        }
+        "schedule" => {
+            if entry.saw_schedule {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: duplicate `schedule` key in update entry"
+                ));
+            }
+            if !val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `schedule` must be a block mapping, got `{val}`"
+                ));
+            }
+            entry.saw_schedule = true;
+            entry.sub = DependabotEntrySub::Schedule {
+                sub_indent: None,
+                saw_any_key: false,
+            };
+        }
+        "cooldown" => {
+            if entry.saw_cooldown {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: duplicate `cooldown` key in update entry"
+                ));
+            }
+            if !val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `cooldown` must be a block mapping, got `{val}`"
+                ));
+            }
+            entry.saw_cooldown = true;
+            entry.sub = DependabotEntrySub::Cooldown {
+                sub_indent: None,
+                saw_any_key: false,
+            };
+        }
+        "groups" => {
+            if entry.saw_groups {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: duplicate `groups` key in update entry"
+                ));
+            }
+            if !val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `groups` must be a block mapping, got `{val}`"
+                ));
+            }
+            entry.saw_groups = true;
+            entry.sub = DependabotEntrySub::Groups {
+                group_indent: None,
+                prop_indent: None,
+                seen_names: BTreeSet::new(),
+                current_group: None,
+                group_sub: DependabotGroupSub::None,
+            };
+        }
+        "open-pull-requests-limit" => {
+            let limit = parse_yaml_int(val, "open-pull-requests-limit", line_no)?;
+            if limit < 1 {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `open-pull-requests-limit` must be >= 1, got {limit}"
+                ));
+            }
+        }
+        "insecure-external-code-execution" => {
+            let policy = parse_clean_yaml_scalar(val, line_no)?;
+            if policy != "deny" {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `insecure-external-code-execution` must not be `{policy}`"
+                ));
+            }
+        }
+        _ => {
+            if val.is_empty() {
+                entry.sub = DependabotEntrySub::Other;
+            } else if !val.starts_with('[') && !val.starts_with('{') {
+                let _ = parse_clean_yaml_scalar(val, line_no)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn process_dependabot_entry_sub(
+    entry: &mut DependabotUpdateEntry,
+    indent: usize,
+    clean: &str,
+    line_no: usize,
+) -> Result<(), String> {
+    match entry.sub {
+        DependabotEntrySub::None => Err(format!(
+            "dependabot.yml:{line_no}: unexpected indented line `{clean}` under scalar field"
+        )),
+        DependabotEntrySub::Other => {
+            if let Some((rk, rv)) = clean.trim_start_matches("- ").split_once(':') {
+                let _ = parse_clean_yaml_scalar(rk, line_no)?;
+                let v = rv.trim();
+                if !v.is_empty() && !v.starts_with('[') && !v.starts_with('{') {
+                    let _ = parse_clean_yaml_scalar(v, line_no)?;
+                }
+            } else if let Some(item) = clean.strip_prefix("- ") {
+                let _ = parse_clean_yaml_scalar(item, line_no)?;
+            }
+            Ok(())
+        }
+        DependabotEntrySub::Schedule {
+            ref mut sub_indent,
+            ref mut saw_any_key,
+        } => {
+            let si = *sub_indent.get_or_insert(indent);
+            if indent != si {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: unexpected indentation inside `schedule:` (expected {si}, got {indent})"
+                ));
+            }
+            if clean == "-" || clean.starts_with("- ") {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected mapping key inside `schedule:`, got `{clean}`"
+                ));
+            }
+            let Some((raw_key, raw_val)) = clean.split_once(':') else {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected `key: value` inside `schedule:`, got `{clean}`"
+                ));
+            };
+            let key = parse_clean_yaml_scalar(raw_key, line_no)?;
+            let val = raw_val.trim();
+            if val.is_empty() {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: `schedule.{key}` must not be empty"
+                ));
+            }
+            *saw_any_key = true;
+            let parsed_val = parse_clean_yaml_scalar(val, line_no)?;
+            if key == "interval" {
+                if entry.schedule_interval.is_some() {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: duplicate `schedule.interval` key"
+                    ));
+                }
+                entry.schedule_interval = Some(parsed_val.to_string());
+            }
+            Ok(())
+        }
+        DependabotEntrySub::Cooldown {
+            ref mut sub_indent,
+            ref mut saw_any_key,
+        } => {
+            let si = *sub_indent.get_or_insert(indent);
+            if indent < si {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: under-indented line inside `cooldown:` (expected >= {si}, got {indent})"
+                ));
+            }
+            if indent > si {
+                if let Some(item) = clean.strip_prefix("- ") {
+                    let _ = parse_clean_yaml_scalar(item, line_no)?;
+                    return Ok(());
+                }
+                return Err(format!(
+                    "dependabot.yml:{line_no}: unexpected nested line `{clean}` inside `cooldown:`"
+                ));
+            }
+            if clean == "-" || clean.starts_with("- ") {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected mapping key inside `cooldown:`, got `{clean}`"
+                ));
+            }
+            let Some((raw_key, raw_val)) = clean.split_once(':') else {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected `key: value` inside `cooldown:`, got `{clean}`"
+                ));
+            };
+            let key = parse_clean_yaml_scalar(raw_key, line_no)?;
+            let val = raw_val.trim();
+            *saw_any_key = true;
+            match key {
+                "default-days" => {
+                    if entry.cooldown_default_days.is_some() {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: duplicate `cooldown.default-days` key"
+                        ));
+                    }
+                    let days = parse_yaml_int(val, "cooldown.default-days", line_no)?;
+                    entry.cooldown_default_days = Some(days);
+                }
+                "semver-major-days" | "semver-minor-days" | "semver-patch-days" => {
+                    let days = parse_yaml_int(val, key, line_no)?;
+                    if days < 3 {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: `cooldown.{key}` ({days}) must be >= 3"
+                        ));
+                    }
+                }
+                "exclude" => {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: `cooldown.exclude` is forbidden"
+                    ));
+                }
+                "include" => {
+                    if !val.is_empty() {
+                        let _ = parse_strict_yaml_flow_list(val, line_no)?;
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: unknown `cooldown` key `{key}`"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        DependabotEntrySub::Groups {
+            ref mut group_indent,
+            ref mut prop_indent,
+            ref mut seen_names,
+            ref mut current_group,
+            ref mut group_sub,
+        } => {
+            let gi = *group_indent.get_or_insert(indent);
+            if indent < gi {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: under-indented line inside `groups:` (expected >= {gi}, got {indent})"
+                ));
+            }
+            if indent == gi {
+                if let Some((prev_name, prev_line, prev_grp)) = current_group.take() {
+                    if matches!(group_sub, DependabotGroupSub::Patterns { .. })
+                        && prev_grp.pattern_count == 0
+                    {
+                        return Err(format!(
+                            "dependabot.yml:{prev_line}: group `{prev_name}` has empty `patterns:` sequence"
+                        ));
+                    }
+                    if prev_grp.has_wildcard_exclude {
+                        return Err(format!(
+                            "dependabot.yml:{prev_line}: group `{prev_name}` `exclude-patterns` must not contain `\"*\"`"
+                        ));
+                    }
+                    entry.groups.push(prev_grp);
+                }
+                *prop_indent = None;
+                *group_sub = DependabotGroupSub::None;
+
+                if clean == "-" || clean.starts_with("- ") {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: expected group name mapping under `groups:`, got `{clean}`"
+                    ));
+                }
+                let Some((raw_gname, raw_gval)) = clean.split_once(':') else {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: expected `<group-name>:` under `groups:`, got `{clean}`"
+                    ));
+                };
+                if !raw_gval.trim().is_empty() {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: group `{}` must be a block mapping, got `{}`",
+                        raw_gname.trim(),
+                        raw_gval.trim()
+                    ));
+                }
+                let gname = parse_clean_yaml_scalar(raw_gname, line_no)?;
+                if gname.is_empty() || gname == "<<" {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: invalid group name `{raw_gname}`"
+                    ));
+                }
+                if !seen_names.insert(gname.to_string()) {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: duplicate group name `{gname}` under `groups:`"
+                    ));
+                }
+                *current_group = Some((gname.to_string(), line_no, DependabotGroup::default()));
+                return Ok(());
+            }
+
+            let Some((ref grp_name, _, ref mut grp)) = current_group else {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: unexpected line `{clean}` under `groups:` without group header"
+                ));
+            };
+            let pi = *prop_indent.get_or_insert(indent);
+            if indent < pi {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: inconsistent indentation in group `{grp_name}` (expected >= {pi}, got {indent})"
+                ));
+            }
+
+            let is_seq_item = clean == "-" || clean.starts_with("- ");
+            let belongs_to_sub = indent > pi
+                || (indent == pi && is_seq_item && !matches!(group_sub, DependabotGroupSub::None));
+
+            if belongs_to_sub {
+                match group_sub {
+                    DependabotGroupSub::None => {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: unexpected indented line `{clean}` in group `{grp_name}`"
+                        ));
+                    }
+                    DependabotGroupSub::Patterns { ref mut seq_indent } => {
+                        let si = *seq_indent.get_or_insert(indent);
+                        if indent != si {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: inconsistent indentation in `patterns` of group `{grp_name}`"
+                            ));
+                        }
+                        let Some(after_dash) = clean.strip_prefix("- ") else {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: expected `- \"<pattern>\"` item in `patterns`, got `{clean}`"
+                            ));
+                        };
+                        let pat = parse_clean_yaml_scalar(after_dash, line_no)?;
+                        if pat.is_empty() {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: empty pattern in group `{grp_name}`"
+                            ));
+                        }
+                        grp.pattern_count += 1;
+                        if pat == "*" {
+                            grp.has_wildcard_pattern = true;
+                        }
+                    }
+                    DependabotGroupSub::ExcludePatterns { ref mut seq_indent } => {
+                        let si = *seq_indent.get_or_insert(indent);
+                        if indent != si {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: inconsistent indentation in `exclude-patterns` of group `{grp_name}`"
+                            ));
+                        }
+                        let Some(after_dash) = clean.strip_prefix("- ") else {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: expected `- \"<pattern>\"` in `exclude-patterns`, got `{clean}`"
+                            ));
+                        };
+                        let pat = parse_clean_yaml_scalar(after_dash, line_no)?;
+                        if pat == "*" {
+                            grp.has_wildcard_exclude = true;
+                        }
+                    }
+                    DependabotGroupSub::Other { ref mut sub_indent } => {
+                        let si = *sub_indent.get_or_insert(indent);
+                        if indent < si {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: inconsistent indentation in group `{grp_name}`"
+                            ));
+                        }
+                        if let Some(after_dash) = clean.strip_prefix("- ") {
+                            let _ = parse_clean_yaml_scalar(after_dash, line_no)?;
+                        } else if let Some((rk, rv)) = clean.split_once(':') {
+                            let _ = parse_clean_yaml_scalar(rk, line_no)?;
+                            if !rv.trim().is_empty() {
+                                let _ = parse_clean_yaml_scalar(rv, line_no)?;
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            if matches!(group_sub, DependabotGroupSub::Patterns { .. }) && grp.pattern_count == 0 {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: empty `patterns:` sequence in group `{grp_name}`"
+                ));
+            }
+            if is_seq_item {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected property mapping in group `{grp_name}`, got `{clean}`"
+                ));
+            }
+            let Some((raw_pkey, raw_pval)) = clean.split_once(':') else {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: expected `key: value` in group `{grp_name}`, got `{clean}`"
+                ));
+            };
+            let pkey = parse_clean_yaml_scalar(raw_pkey, line_no)?;
+            let pval = raw_pval.trim();
+            match pkey {
+                "patterns" => {
+                    if grp.saw_patterns {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: duplicate `patterns` key in group `{grp_name}`"
+                        ));
+                    }
+                    grp.saw_patterns = true;
+                    if pval.is_empty() {
+                        *group_sub = DependabotGroupSub::Patterns { seq_indent: None };
+                    } else if pval.starts_with('[') && pval.ends_with(']') {
+                        let items = parse_strict_yaml_flow_list(pval, line_no)?;
+                        if items.is_empty() {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: `patterns` in group `{grp_name}` must not be empty"
+                            ));
+                        }
+                        for pat in items {
+                            grp.pattern_count += 1;
+                            if pat == "*" {
+                                grp.has_wildcard_pattern = true;
+                            }
+                        }
+                        *group_sub = DependabotGroupSub::None;
+                    } else {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: `patterns` in group `{grp_name}` must be a YAML list, got `{pval}`"
+                        ));
+                    }
+                }
+                "exclude-patterns" => {
+                    if pval.is_empty() {
+                        *group_sub = DependabotGroupSub::ExcludePatterns { seq_indent: None };
+                    } else if pval.starts_with('[') && pval.ends_with(']') {
+                        for pat in parse_strict_yaml_flow_list(pval, line_no)? {
+                            if pat == "*" {
+                                grp.has_wildcard_exclude = true;
+                            }
+                        }
+                        *group_sub = DependabotGroupSub::None;
+                    } else {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: `exclude-patterns` in group `{grp_name}` must be a YAML list"
+                        ));
+                    }
+                }
+                _ => {
+                    if pval.is_empty() {
+                        *group_sub = DependabotGroupSub::Other { sub_indent: None };
+                    } else {
+                        if pval.starts_with('[') && pval.ends_with(']') {
+                            let _ = parse_strict_yaml_flow_list(pval, line_no)?;
+                        } else {
+                            let _ = parse_clean_yaml_scalar(pval, line_no)?;
+                        }
+                        *group_sub = DependabotGroupSub::None;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_dependabot_config(content: &str) -> Result<(), String> {
+    let mut saw_version = false;
+    let mut saw_updates = false;
+    let mut in_updates = false;
+    let mut updates_seq_indent: Option<usize> = None;
+    let mut current_entry: Option<DependabotUpdateEntry> = None;
+    let mut entries: Vec<DependabotUpdateEntry> = Vec::new();
+    let mut total_lines = 0usize;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        total_lines = line_no;
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        if trimmed_start.starts_with('\t') {
+            return Err(format!(
+                "dependabot.yml:{line_no}: forbidden tab indentation"
+            ));
+        }
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed_start.len();
+        let clean = strip_yaml_comment(trimmed_start).trim_end();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.contains('\r') {
+            return Err(format!(
+                "dependabot.yml:{line_no}: forbidden bare carriage return"
+            ));
+        }
+
+        let is_seq_line = clean == "-" || clean.starts_with("- ");
+
+        if in_updates {
+            if indent == 0 && !is_seq_line {
+                if let Some(mut prev) = current_entry.take() {
+                    finalize_dependabot_entry_sub(&mut prev, line_no)?;
+                    entries.push(prev);
+                }
+                in_updates = false;
+            } else {
+                let seq_indent = match updates_seq_indent {
+                    Some(si) => si,
+                    None => {
+                        if !is_seq_line {
+                            return Err(format!(
+                                "dependabot.yml:{line_no}: expected `- ` sequence item under `updates:`, got `{clean}`"
+                            ));
+                        }
+                        updates_seq_indent = Some(indent);
+                        indent
+                    }
+                };
+
+                if indent < seq_indent {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: under-indented line in `updates:` (expected >= {seq_indent}, got {indent})"
+                    ));
+                }
+                if indent == seq_indent {
+                    if !is_seq_line {
+                        return Err(format!(
+                            "dependabot.yml:{line_no}: expected `- ` sequence item under `updates:`, got `{clean}`"
+                        ));
+                    }
+                    if let Some(mut prev) = current_entry.take() {
+                        finalize_dependabot_entry_sub(&mut prev, line_no)?;
+                        entries.push(prev);
+                    }
+                    let mut entry = DependabotUpdateEntry::new(line_no);
+                    if let Some(after_dash) = clean.strip_prefix("- ") {
+                        let trimmed_after = after_dash.trim_start_matches(' ');
+                        if !trimmed_after.is_empty() {
+                            let extra = after_dash.len() - trimmed_after.len();
+                            entry.map_indent = Some(indent + 2 + extra);
+                            process_dependabot_entry_key(&mut entry, trimmed_after, line_no)?;
+                        }
+                    }
+                    current_entry = Some(entry);
+                    continue;
+                }
+
+                let Some(ref mut entry) = current_entry else {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: unexpected indented line `{clean}` in `updates:`"
+                    ));
+                };
+                let map_indent = *entry.map_indent.get_or_insert(indent);
+                if indent < map_indent {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: under-indented line in update entry (expected >= {map_indent}, got {indent})"
+                    ));
+                }
+                if indent == map_indent {
+                    finalize_dependabot_entry_sub(entry, line_no)?;
+                    process_dependabot_entry_key(entry, clean, line_no)?;
+                } else {
+                    process_dependabot_entry_sub(entry, indent, clean, line_no)?;
+                }
+                continue;
+            }
+        }
+
+        if indent != 0 {
+            return Err(format!(
+                "dependabot.yml:{line_no}: unexpected indented line `{clean}` outside `updates:`"
+            ));
+        }
+        if is_seq_line {
+            return Err(format!(
+                "dependabot.yml:{line_no}: unexpected top-level sequence item `{clean}`"
+            ));
+        }
+        let Some((raw_top_k, raw_top_v)) = clean.split_once(':') else {
+            return Err(format!(
+                "dependabot.yml:{line_no}: expected top-level `key: value`, got `{clean}`"
+            ));
+        };
+        let top_key = parse_clean_yaml_scalar(raw_top_k, line_no)?;
+        let top_val = raw_top_v.trim();
+        match top_key {
+            "version" => {
+                if saw_version {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: duplicate top-level `version` key"
+                    ));
+                }
+                let ver = parse_yaml_int(top_val, "version", line_no)?;
+                if ver != 2 {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: top-level `version` must be `2`, got `{ver}`"
+                    ));
+                }
+                saw_version = true;
+            }
+            "updates" => {
+                if saw_updates {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: duplicate top-level `updates` key"
+                    ));
+                }
+                if !top_val.is_empty() {
+                    return Err(format!(
+                        "dependabot.yml:{line_no}: top-level `updates` must be a block sequence, got `{top_val}`"
+                    ));
+                }
+                saw_updates = true;
+                in_updates = true;
+                updates_seq_indent = None;
+            }
+            _ => {
+                return Err(format!(
+                    "dependabot.yml:{line_no}: unexpected top-level key `{top_key}`"
+                ));
+            }
+        }
+    }
+
+    if let Some(mut last) = current_entry.take() {
+        finalize_dependabot_entry_sub(&mut last, total_lines.max(1))?;
+        entries.push(last);
+    }
+
+    if !saw_version {
+        return Err("dependabot.yml: missing top-level `version: 2`".to_string());
+    }
+    if !saw_updates || entries.is_empty() {
+        return Err("dependabot.yml: missing or empty top-level `updates:` sequence".to_string());
+    }
+
+    let mut seen_ecosystems: BTreeSet<String> = BTreeSet::new();
+    for entry in &entries {
+        let line_no = entry.start_line;
+        let eco = entry.ecosystem.as_deref().ok_or_else(|| {
+            format!("dependabot.yml:{line_no}: update entry missing `package-ecosystem`")
+        })?;
+        if !EXPECTED_DEPENDABOT_ECOSYSTEMS.contains(&eco) {
+            return Err(format!(
+                "dependabot.yml:{line_no}: disallowed `package-ecosystem: {eco}` (expected only `github-actions` and `cargo`)"
+            ));
+        }
+        if !seen_ecosystems.insert(eco.to_string()) {
+            return Err(format!(
+                "dependabot.yml:{line_no}: duplicate `package-ecosystem: {eco}` entry"
+            ));
+        }
+
+        if entry.directory.as_deref() != Some("/") {
+            return Err(format!(
+                "dependabot.yml:{line_no}: ecosystem `{eco}` must set `directory: \"/\"`, got {:?}",
+                entry.directory
+            ));
+        }
+        if entry.schedule_interval.as_deref() != Some("weekly") {
+            return Err(format!(
+                "dependabot.yml:{line_no}: ecosystem `{eco}` must set `schedule.interval: \"weekly\"`, got {:?}",
+                entry.schedule_interval
+            ));
+        }
+        let Some(days) = entry.cooldown_default_days else {
+            return Err(format!(
+                "dependabot.yml:{line_no}: ecosystem `{eco}` missing `cooldown.default-days` (must be >= 3)"
+            ));
+        };
+        if days < 3 {
+            return Err(format!(
+                "dependabot.yml:{line_no}: ecosystem `{eco}` sets weak `cooldown.default-days: {days}` (must be >= 3)"
+            ));
+        }
+        if !entry.groups.iter().any(|g| g.has_wildcard_pattern) {
+            return Err(format!(
+                "dependabot.yml:{line_no}: ecosystem `{eco}` must configure a `groups` entry containing `patterns` with `\"*\"`"
+            ));
+        }
+    }
+
+    for &required in EXPECTED_DEPENDABOT_ECOSYSTEMS {
+        if !seen_ecosystems.contains(required) {
+            return Err(format!(
+                "dependabot.yml: missing required `package-ecosystem: {required}` in `updates`"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn find_forbidden_build_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     // (dir_path, is_fuzz_root)
@@ -1845,6 +2800,12 @@ fn test_live_repository_release_and_supply_chain_governance() {
         fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md from repo root");
     validate_security_policy(&security_md, &verified_version)
         .expect("SECURITY.md must align with release.yml and crate version");
+
+    // 5. Dependabot configuration governance (.github/dependabot.yml)
+    let dependabot_yml = fs::read_to_string(root.join(".github").join("dependabot.yml"))
+        .expect("read .github/dependabot.yml from repo root");
+    validate_dependabot_config(&dependabot_yml)
+        .expect(".github/dependabot.yml supply-chain invariants must hold");
 }
 
 #[test]
@@ -2274,6 +3235,18 @@ jobs:
         let live_fuzz_build = tmp.join("fuzz").join("build.rs");
         fs::write(&live_fuzz_build, b"fn main() {}\n").unwrap();
         assert_eq!(find_forbidden_build_rs(tmp).unwrap(), vec![live_fuzz_build]);
+
+        // Live .github/dependabot.yml mutation checks
+        let live_dep = fs::read_to_string(repo_root().join(".github/dependabot.yml")).unwrap();
+        validate_dependabot_config(&live_dep).expect("live .github/dependabot.yml valid");
+        let live_dep_weak_cooldown = live_dep.replace("default-days: 3", "default-days: 2");
+        assert!(validate_dependabot_config(&live_dep_weak_cooldown)
+            .unwrap_err()
+            .contains("cooldown.default-days"));
+        let live_dep_no_wildcard = live_dep.replace("- \"*\"", "- \"actions/*\"");
+        assert!(validate_dependabot_config(&live_dep_no_wildcard)
+            .unwrap_err()
+            .contains("patterns"));
     }
 
     // SECURITY.md regressions
@@ -2293,4 +3266,264 @@ jobs:
     assert!(validate_security_policy(sec_false_oidc, "0.1.0")
         .unwrap_err()
         .contains("OIDC/Trusted Publishing"));
+
+    // Dependabot (.github/dependabot.yml) governance positive & adversarial negative tests
+    let valid_dependabot = concat!(
+        "# Dependabot v2 configuration\r\n",
+        "version: 2 # schema version\r\n",
+        "updates:\r\n",
+        "  - package-ecosystem: \"github-actions\"\r\n",
+        "    directory: \"/\"\r\n",
+        "    schedule:\r\n",
+        "      interval: \"weekly\"\r\n",
+        "    open-pull-requests-limit: 5\r\n",
+        "    commit-message:\r\n",
+        "      prefix: \"ci(deps)\"\r\n",
+        "    cooldown:\r\n",
+        "      default-days: 3\r\n",
+        "    groups:\r\n",
+        "      github-actions:\r\n",
+        "        patterns:\r\n",
+        "          - \"*\"\r\n",
+        "\r\n",
+        "  - package-ecosystem: \"cargo\"\r\n",
+        "    directory: \"/\"\r\n",
+        "    schedule:\r\n",
+        "      interval: \"weekly\"\r\n",
+        "    open-pull-requests-limit: 5\r\n",
+        "    commit-message:\r\n",
+        "      prefix: \"chore(deps)\"\r\n",
+        "    cooldown:\r\n",
+        "      default-days: 3\r\n",
+        "    groups:\r\n",
+        "      cargo-dependencies:\r\n",
+        "        patterns:\r\n",
+        "          - \"*\"\r\n",
+    );
+    validate_dependabot_config(valid_dependabot).expect("baseline dependabot fixture valid");
+
+    // Reversed ecosystem order, single-quoted scalars, inline `patterns: ['*']`, and default-days > 3 valid
+    let alt_valid_dependabot = r#"version: 2
+updates:
+  - package-ecosystem: 'cargo'
+    directory: '/'
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      all-cargo:
+        patterns: ['*']
+  - directory: /
+    package-ecosystem: github-actions
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 5
+    groups:
+      all-gha:
+        patterns:
+          - '*'
+"#;
+    validate_dependabot_config(alt_valid_dependabot)
+        .expect("reordered/single-quoted/flow-list dependabot fixture valid");
+
+    // 1. Reject `pip` ecosystem (replacing `cargo` OR appended alongside `github-actions` + `cargo`)
+    let dep_pip_replace = valid_dependabot.replace("\"cargo\"", "\"pip\"");
+    assert!(validate_dependabot_config(&dep_pip_replace)
+        .unwrap_err()
+        .contains("disallowed `package-ecosystem: pip`"));
+    let dep_pip_extra = format!(
+        "{valid_dependabot}\n  - package-ecosystem: \"pip\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 3\n    groups:\n      pip-deps:\n        patterns:\n          - \"*\"\n"
+    );
+    assert!(validate_dependabot_config(&dep_pip_extra)
+        .unwrap_err()
+        .contains("disallowed `package-ecosystem: pip`"));
+
+    // 2. Reject unknown ecosystems (`npm`, `docker`, `gomod`) and quoted-key smuggling
+    for unknown_eco in ["npm", "docker", "gomod"] {
+        let mutated = valid_dependabot.replace("\"cargo\"", &format!("\"{unknown_eco}\""));
+        assert!(
+            validate_dependabot_config(&mutated)
+                .unwrap_err()
+                .contains(&format!("disallowed `package-ecosystem: {unknown_eco}`")),
+            "failed to reject unknown ecosystem `{unknown_eco}`"
+        );
+    }
+    let dep_quoted_key_pip = valid_dependabot.replace(
+        "- package-ecosystem: \"cargo\"",
+        "- 'package-ecosystem': 'pip'",
+    );
+    assert!(validate_dependabot_config(&dep_quoted_key_pip)
+        .unwrap_err()
+        .contains("disallowed `package-ecosystem: pip`"));
+
+    // 3. Reject duplicate ecosystems (duplicate `cargo` replacing `github-actions` or 3 entries)
+    let dep_dup_only = valid_dependabot.replace("\"github-actions\"", "\"cargo\"");
+    assert!(validate_dependabot_config(&dep_dup_only)
+        .unwrap_err()
+        .contains("duplicate `package-ecosystem: cargo`"));
+    let dep_dup_third = format!(
+        "{valid_dependabot}\n  - package-ecosystem: \"cargo\"\n    directory: \"/\"\n    schedule:\n      interval: \"weekly\"\n    cooldown:\n      default-days: 3\n    groups:\n      extra:\n        patterns:\n          - \"*\"\n"
+    );
+    assert!(validate_dependabot_config(&dep_dup_third)
+        .unwrap_err()
+        .contains("duplicate `package-ecosystem: cargo`"));
+
+    // 4. Reject missing `github-actions` or missing `cargo`
+    let cargo_idx = valid_dependabot
+        .find("  - package-ecosystem: \"cargo\"")
+        .unwrap();
+    let only_gha = &valid_dependabot[..cargo_idx];
+    assert!(validate_dependabot_config(only_gha)
+        .unwrap_err()
+        .contains("missing required `package-ecosystem: cargo`"));
+    let only_cargo = format!("version: 2\nupdates:\n{}", &valid_dependabot[cargo_idx..]);
+    assert!(validate_dependabot_config(&only_cargo)
+        .unwrap_err()
+        .contains("missing required `package-ecosystem: github-actions`"));
+
+    // 5. Reject missing or wrong `version`
+    assert!(
+        validate_dependabot_config(&valid_dependabot.replace("version: 2", "version: 1"))
+            .unwrap_err()
+            .contains("version")
+    );
+    assert!(
+        validate_dependabot_config(&valid_dependabot.replace("version: 2", "version: \"2\""))
+            .unwrap_err()
+            .contains("version")
+    );
+    assert!(validate_dependabot_config(
+        &valid_dependabot.replace("version: 2 # schema version\r\n", "")
+    )
+    .unwrap_err()
+    .contains("missing top-level `version: 2`"));
+
+    // 6. Reject wrong/missing `directory` or `schedule.interval`
+    assert!(validate_dependabot_config(&valid_dependabot.replacen(
+        "directory: \"/\"",
+        "directory: \"/sub\"",
+        1
+    ))
+    .unwrap_err()
+    .contains("directory"));
+    assert!(validate_dependabot_config(&valid_dependabot.replacen(
+        "directory: \"/\"",
+        "directories: [\"/\"]",
+        1
+    ))
+    .unwrap_err()
+    .contains("directories"));
+    assert!(validate_dependabot_config(&valid_dependabot.replacen(
+        "interval: \"weekly\"",
+        "interval: \"daily\"",
+        1
+    ))
+    .unwrap_err()
+    .contains("schedule.interval"));
+
+    // 7. Reject missing or weak `cooldown.default-days` (< 3, negative, commented out, semver override, exclude)
+    for bad_days in ["2", "1", "0", "-1", "\"3\""] {
+        let mutated =
+            valid_dependabot.replacen("default-days: 3", &format!("default-days: {bad_days}"), 1);
+        assert!(
+            validate_dependabot_config(&mutated)
+                .unwrap_err()
+                .contains("cooldown.default-days"),
+            "failed to reject default-days: {bad_days}"
+        );
+    }
+    let no_cooldown =
+        valid_dependabot.replacen("    cooldown:\r\n      default-days: 3\r\n", "", 1);
+    assert!(validate_dependabot_config(&no_cooldown)
+        .unwrap_err()
+        .contains("missing `cooldown.default-days`"));
+    let commented_cooldown =
+        valid_dependabot.replacen("default-days: 3", "default-days: 2 # default-days: 3", 1);
+    assert!(validate_dependabot_config(&commented_cooldown)
+        .unwrap_err()
+        .contains("cooldown.default-days"));
+    let weak_semver_patch = valid_dependabot.replacen(
+        "      default-days: 3\r\n",
+        "      default-days: 3\r\n      semver-patch-days: 1\r\n",
+        1,
+    );
+    assert!(validate_dependabot_config(&weak_semver_patch)
+        .unwrap_err()
+        .contains("semver-patch-days"));
+    let cooldown_exclude = valid_dependabot.replacen(
+        "      default-days: 3\r\n",
+        "      default-days: 3\r\n      exclude: [\"*\"]\r\n",
+        1,
+    );
+    assert!(validate_dependabot_config(&cooldown_exclude)
+        .unwrap_err()
+        .contains("cooldown.exclude"));
+
+    // 8. Reject missing `groups`, missing `patterns`, missing `"*"`, unquoted `*` alias, or `exclude-patterns: ["*"]`
+    let no_groups = valid_dependabot.replacen(
+        "    groups:\r\n      github-actions:\r\n        patterns:\r\n          - \"*\"\r\n",
+        "",
+        1,
+    );
+    assert!(validate_dependabot_config(&no_groups)
+        .unwrap_err()
+        .contains("groups"));
+    let narrow_pattern = valid_dependabot.replacen("- \"*\"", "- \"serde*\"", 1);
+    assert!(validate_dependabot_config(&narrow_pattern)
+        .unwrap_err()
+        .contains("patterns"));
+    let empty_flow_patterns =
+        valid_dependabot.replacen("patterns:\r\n          - \"*\"", "patterns: []", 1);
+    assert!(validate_dependabot_config(&empty_flow_patterns)
+        .unwrap_err()
+        .contains("must not be empty"));
+    let commented_wildcard = valid_dependabot.replacen("- \"*\"", "- \"actions/*\" # - \"*\"", 1);
+    assert!(validate_dependabot_config(&commented_wildcard)
+        .unwrap_err()
+        .contains("patterns"));
+    let unquoted_alias_star = valid_dependabot.replacen("- \"*\"", "- *", 1);
+    assert!(validate_dependabot_config(&unquoted_alias_star)
+        .unwrap_err()
+        .contains("unquoted `*`"));
+    let neutralized_group = valid_dependabot.replacen(
+        "          - \"*\"\r\n",
+        "          - \"*\"\r\n        exclude-patterns:\r\n          - \"*\"\r\n",
+        1,
+    );
+    assert!(validate_dependabot_config(&neutralized_group)
+        .unwrap_err()
+        .contains("exclude-patterns"));
+
+    // 9. Reject disabled PR limit (`open-pull-requests-limit: 0`), `insecure-external-code-execution: allow`, tabs, & duplicate keys
+    let zero_pr_limit = valid_dependabot.replacen(
+        "open-pull-requests-limit: 5",
+        "open-pull-requests-limit: 0",
+        1,
+    );
+    assert!(validate_dependabot_config(&zero_pr_limit)
+        .unwrap_err()
+        .contains("open-pull-requests-limit"));
+    let insecure_exec = valid_dependabot.replacen(
+        "    directory: \"/\"\r\n",
+        "    directory: \"/\"\r\n    insecure-external-code-execution: \"allow\"\r\n",
+        1,
+    );
+    assert!(validate_dependabot_config(&insecure_exec)
+        .unwrap_err()
+        .contains("insecure-external-code-execution"));
+    let tab_indented =
+        valid_dependabot.replacen("  - package-ecosystem:", "\t- package-ecosystem:", 1);
+    assert!(validate_dependabot_config(&tab_indented)
+        .unwrap_err()
+        .contains("tab indentation"));
+    let duplicate_dir_key = valid_dependabot.replacen(
+        "    directory: \"/\"\r\n",
+        "    directory: \"/\"\r\n    directory: \"/other\"\r\n",
+        1,
+    );
+    assert!(validate_dependabot_config(&duplicate_dir_key)
+        .unwrap_err()
+        .contains("duplicate `directory`"));
 }
