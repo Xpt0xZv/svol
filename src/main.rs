@@ -13,10 +13,14 @@ use std::thread;
 use svol::error::{push_json_escaped, sanitize_for_terminal, XmlError};
 use svol::lsp::run_lsp_server;
 use svol::{
-    atomic_replace_file, format_xml, format_xml_with_scratch, is_supported_xml_path, lint_xml,
-    lint_xml_with_scratch, read_file_bounded_into, Config, EngineScratch, DEFAULT_INDENT_WIDTH,
-    DEFAULT_LINE_WIDTH, DEFAULT_MAX_INPUT_BYTES, SUPPORTED_EXTENSIONS,
+    atomic_replace_file, check_xml_with_scratch, format_xml, format_xml_with_scratch,
+    is_supported_xml_path, lint_xml, lint_xml_with_scratch, read_file_bounded_into, Config,
+    EngineScratch, DEFAULT_INDENT_WIDTH, DEFAULT_LINE_WIDTH, DEFAULT_MAX_INPUT_BYTES,
+    SUPPORTED_EXTENSIONS,
 };
+
+/// Minimum aggregate input size (256 KiB) required before spawning worker threads.
+const PARALLEL_BYTES_THRESHOLD: u64 = 256 * 1024;
 
 /// Maximum directory recursion depth for the non-recursive directory walker.
 const MAX_WALK_DEPTH: usize = 64;
@@ -49,12 +53,27 @@ struct CliOptions {
     stdin_filepath: Option<String>,
 }
 
+fn default_threads_for_logical(logical: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if logical >= 8 {
+            (logical / 2).clamp(1, 16)
+        } else {
+            logical.max(1)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        logical.clamp(1, 64)
+    }
+}
+
 impl Default for CliOptions {
     fn default() -> Self {
-        let default_threads = thread::available_parallelism()
+        let logical = thread::available_parallelism()
             .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 64);
+            .unwrap_or(4);
+        let default_threads = default_threads_for_logical(logical);
         Self {
             mode: Mode::Lint,
             output_format: OutputFormat::Text,
@@ -429,29 +448,38 @@ fn run_stdin(opts: &CliOptions) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Mode::FormatCheck => match format_xml(&buf, &opts.config) {
-            Ok(formatted) => {
-                if formatted != buf {
-                    let _ = writeln!(
-                        err_lock,
-                        "{}: would be reformatted",
-                        sanitize_for_terminal(label)
-                    );
-                    return ExitCode::from(1);
+        Mode::FormatCheck => {
+            let mut scratch = EngineScratch::new();
+            match check_xml_with_scratch(&buf, &opts.config, &mut scratch) {
+                Ok(is_formatted) => {
+                    if !is_formatted {
+                        let _ = writeln!(
+                            err_lock,
+                            "{}: would be reformatted",
+                            sanitize_for_terminal(label)
+                        );
+                        return ExitCode::from(1);
+                    }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
+                Err(errs) => {
+                    emit_diagnostics(&mut err_lock, Some(label), &errs, opts.output_format);
+                    ExitCode::from(1)
+                }
             }
-            Err(errs) => {
-                emit_diagnostics(&mut err_lock, Some(label), &errs, opts.output_format);
-                ExitCode::from(1)
-            }
-        },
+        }
         Mode::Lsp => ExitCode::SUCCESS,
     }
 }
 
+#[derive(Debug, Clone)]
+struct DiscoveredFile {
+    path: PathBuf,
+    size_hint: u64,
+}
+
 /// Bounded non-recursive directory walker and canonical path deduplicator.
-fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<DiscoveredFile>, Vec<String>) {
     let mut discovered = Vec::new();
     let mut seen = HashSet::new();
     let mut errors = Vec::new();
@@ -476,7 +504,13 @@ fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<Strin
 
         if meta.is_file() {
             // Explicitly specified regular file on CLI is accepted regardless of extension
-            try_insert_unique_file(root.clone(), &mut seen, &mut discovered, need_dedup);
+            try_insert_unique_file(
+                root.clone(),
+                meta.len(),
+                &mut seen,
+                &mut discovered,
+                need_dedup,
+            );
             continue;
         }
 
@@ -508,7 +542,7 @@ fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<Strin
                 }
             };
 
-            let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+            let mut entries: Vec<(PathBuf, bool, u64)> = Vec::new();
             for entry_res in read_dir {
                 let entry = match entry_res {
                     Ok(e) => e,
@@ -530,16 +564,17 @@ fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<Strin
                 let file_name = entry.file_name();
                 if ft.is_dir() {
                     if !should_skip_dir_name(&file_name) {
-                        entries.push((entry.path(), true));
+                        entries.push((entry.path(), true, 0));
                     }
                 } else if ft.is_file() && is_supported_xml_path(Path::new(&file_name)) {
-                    entries.push((entry.path(), false));
+                    let size_hint = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    entries.push((entry.path(), false, size_hint));
                 }
             }
             // Sort descending so LIFO stack visits entries in deterministic ascending order
-            entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+            entries.sort_unstable_by(|(a, _, _), (b, _, _)| b.cmp(a));
 
-            for (path, is_dir) in entries {
+            for (path, is_dir, size_hint) in entries {
                 if discovered.len() >= MAX_DISCOVERED_FILES {
                     errors.push(format!(
                         "maximum discovered file limit ({}) reached",
@@ -551,7 +586,7 @@ fn discover_and_deduplicate_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<Strin
                 if is_dir {
                     stack.push((path, depth + 1));
                 } else {
-                    try_insert_unique_file(path, &mut seen, &mut discovered, need_dedup);
+                    try_insert_unique_file(path, size_hint, &mut seen, &mut discovered, need_dedup);
                 }
             }
         }
@@ -572,17 +607,18 @@ fn should_skip_dir_name(name: &OsStr) -> bool {
 
 fn try_insert_unique_file(
     path: PathBuf,
+    size_hint: u64,
     seen: &mut HashSet<PathBuf>,
-    discovered: &mut Vec<PathBuf>,
+    discovered: &mut Vec<DiscoveredFile>,
     need_dedup: bool,
 ) {
     if !need_dedup {
-        discovered.push(path);
+        discovered.push(DiscoveredFile { path, size_hint });
         return;
     }
     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     if seen.insert(key) {
-        discovered.push(path);
+        discovered.push(DiscoveredFile { path, size_hint });
     }
 }
 
@@ -608,34 +644,47 @@ struct FileProcessResult {
 }
 
 /// Runs `process_single_file` across a bounded `std::thread::scope` worker pool.
-fn run_worker_pool(files: &[PathBuf], opts: &CliOptions) -> Vec<FileProcessResult> {
-    if files.len() == 1 || opts.threads <= 1 {
+fn run_worker_pool(files: &[DiscoveredFile], opts: &CliOptions) -> Vec<FileProcessResult> {
+    let total_size_hint = files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_hint));
+    if files.len() <= 1 || opts.threads <= 1 || total_size_hint < PARALLEL_BYTES_THRESHOLD {
         let mut scratch = WorkerScratch::new();
         return files
             .iter()
-            .map(|p| process_single_file(p, opts, &mut scratch))
+            .map(|f| process_single_file(&f.path, opts, &mut scratch))
             .collect();
     }
 
+    let mut dispatch_order: Vec<usize> = (0..files.len()).collect();
+    dispatch_order.sort_unstable_by(|&a, &b| {
+        files[b]
+            .size_hint
+            .cmp(&files[a].size_hint)
+            .then_with(|| a.cmp(&b))
+    });
+
     let worker_count = opts.threads.min(files.len()).clamp(1, 64);
-    let next_idx = AtomicUsize::new(0);
+    let next_slot = AtomicUsize::new(0);
+    let order_ref = dispatch_order.as_slice();
 
     let mut worker_outputs: Vec<Vec<(usize, FileProcessResult)>> = Vec::with_capacity(worker_count);
 
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let next_ref = &next_idx;
+            let next_ref = &next_slot;
             handles.push(s.spawn(move || {
                 let mut local = Vec::new();
                 let mut scratch = WorkerScratch::new();
                 loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= files.len() {
+                    let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if slot >= order_ref.len() {
                         break;
                     }
-                    let res = process_single_file(&files[idx], opts, &mut scratch);
-                    local.push((idx, res));
+                    let orig_idx = order_ref[slot];
+                    let res = process_single_file(&files[orig_idx].path, opts, &mut scratch);
+                    local.push((orig_idx, res));
                 }
                 local
             }));
@@ -649,7 +698,7 @@ fn run_worker_pool(files: &[PathBuf], opts: &CliOptions) -> Vec<FileProcessResul
 
     let mut indexed: Vec<(usize, FileProcessResult)> =
         worker_outputs.into_iter().flatten().collect();
-    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    indexed.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
     indexed.into_iter().map(|(_, r)| r).collect()
 }
 
@@ -698,11 +747,11 @@ fn process_single_file(
             }
         }
         Mode::FormatCheck => {
-            match format_xml_with_scratch(&scratch.input_buf, &opts.config, &mut scratch.engine) {
-                Ok(formatted) => FileProcessResult {
+            match check_xml_with_scratch(&scratch.input_buf, &opts.config, &mut scratch.engine) {
+                Ok(is_formatted) => FileProcessResult {
                     display_path,
                     diagnostics: Vec::new(),
-                    check_failed: formatted != scratch.input_buf.as_slice(),
+                    check_failed: !is_formatted,
                     stdout_output: None,
                 },
                 Err(diagnostics) => FileProcessResult {
@@ -803,6 +852,28 @@ mod tests {
         assert_eq!(opts.output_format, OutputFormat::Json);
         assert_eq!(opts.threads, 2);
         assert_eq!(opts.paths, vec![PathBuf::from("sample.xml")]);
+    }
+
+    #[test]
+    fn test_default_threads_policy() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(default_threads_for_logical(0), 1);
+            assert_eq!(default_threads_for_logical(1), 1);
+            assert_eq!(default_threads_for_logical(4), 4);
+            assert_eq!(default_threads_for_logical(7), 7);
+            assert_eq!(default_threads_for_logical(8), 4);
+            assert_eq!(default_threads_for_logical(16), 8);
+            assert_eq!(default_threads_for_logical(24), 12);
+            assert_eq!(default_threads_for_logical(32), 16);
+            assert_eq!(default_threads_for_logical(64), 16);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(default_threads_for_logical(0), 1);
+            assert_eq!(default_threads_for_logical(8), 8);
+            assert_eq!(default_threads_for_logical(128), 64);
+        }
     }
 
     #[test]

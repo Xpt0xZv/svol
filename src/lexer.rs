@@ -290,14 +290,19 @@ impl<'a> XmlFrame<'a> {
             map.insert(prefix, uri);
             return;
         }
-        self.ns_bindings.push((prefix, uri));
-        if self.ns_bindings.len() > 8 {
-            let mut map = HashMap::with_capacity_and_hasher(16, RandomState::new());
-            for (k, v) in self.ns_bindings.drain(..) {
-                map.insert(k, v);
+        if self.ns_bindings.len() < 8 {
+            if self.ns_bindings.capacity() == 0 {
+                self.ns_bindings.reserve_exact(8);
             }
-            self.ns_map = Some(map);
+            self.ns_bindings.push((prefix, uri));
+            return;
         }
+        let mut map = HashMap::with_capacity_and_hasher(16, RandomState::new());
+        for (k, v) in self.ns_bindings.drain(..) {
+            map.insert(k, v);
+        }
+        map.insert(prefix, uri);
+        self.ns_map = Some(map);
     }
 
     #[inline]
@@ -753,6 +758,47 @@ fn decode_utf8_at(bytes: &[u8], pos: usize) -> Result<(u32, usize), ()> {
     }
 }
 
+/// ASCII lookup table for XML 1.0 `NameStartChar`:
+/// `1` = ASCII `NCNameStartChar` (`A-Z`, `a-z`, `_`), `2` = `:`, `0` = non-start or `>= 0x80`.
+const ASCII_NAME_START_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        if (b >= b'A' as usize && b <= b'Z' as usize)
+            || (b >= b'a' as usize && b <= b'z' as usize)
+            || b == b'_' as usize
+        {
+            lut[b] = 1;
+        } else if b == b':' as usize {
+            lut[b] = 2;
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// ASCII lookup table for XML 1.0 `NameChar`:
+/// `1` = ASCII `NCNameChar` (`A-Z`, `a-z`, `0-9`, `_`, `-`, `.`), `2` = `:`, `0` = other or `>= 0x80`.
+const ASCII_NAME_CHAR_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        if (b >= b'A' as usize && b <= b'Z' as usize)
+            || (b >= b'a' as usize && b <= b'z' as usize)
+            || (b >= b'0' as usize && b <= b'9' as usize)
+            || b == b'_' as usize
+            || b == b'-' as usize
+            || b == b'.' as usize
+        {
+            lut[b] = 1;
+        } else if b == b':' as usize {
+            lut[b] = 2;
+        }
+        b += 1;
+    }
+    lut
+};
+
 /// Validates and splits a QName (`prefix:local` or `local`) according to W3C Namespaces in XML 1.0.
 fn split_and_validate_qname(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), XmlErrorKind> {
     if raw.is_empty() {
@@ -763,25 +809,55 @@ fn split_and_validate_qname(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), XmlErr
     let mut is_start = true;
     while i < raw.len() {
         let b = raw[i];
-        if b == b':' {
-            if colon_pos.is_some() || i == 0 || i + 1 == raw.len() {
+        if is_start {
+            let cls = ASCII_NAME_START_LUT[b as usize];
+            if cls == 1 {
+                i += 1;
+                is_start = false;
+                while i < raw.len() && ASCII_NAME_CHAR_LUT[raw[i] as usize] == 1 {
+                    i += 1;
+                }
+                continue;
+            }
+            if cls == 2 {
                 return Err(XmlErrorKind::InvalidQName);
             }
-            colon_pos = Some(i);
-            is_start = true;
-            i += 1;
-            continue;
-        }
-        let (cp, len) = decode_utf8_at(raw, i).map_err(|()| XmlErrorKind::InvalidUtf8)?;
-        if is_start {
-            if !is_name_start_char(cp) || cp == b':' as u32 {
+            if b < 0x80 {
+                return Err(XmlErrorKind::InvalidName);
+            }
+            let (cp, len) = decode_utf8_at(raw, i).map_err(|()| XmlErrorKind::InvalidUtf8)?;
+            if !is_name_start_char(cp) {
                 return Err(XmlErrorKind::InvalidName);
             }
             is_start = false;
-        } else if !is_name_char(cp) || cp == b':' as u32 {
-            return Err(XmlErrorKind::InvalidName);
+            i += len;
+        } else {
+            let cls = ASCII_NAME_CHAR_LUT[b as usize];
+            if cls == 1 {
+                i += 1;
+                while i < raw.len() && ASCII_NAME_CHAR_LUT[raw[i] as usize] == 1 {
+                    i += 1;
+                }
+                continue;
+            }
+            if cls == 2 {
+                if colon_pos.is_some() || i + 1 == raw.len() {
+                    return Err(XmlErrorKind::InvalidQName);
+                }
+                colon_pos = Some(i);
+                is_start = true;
+                i += 1;
+                continue;
+            }
+            if b < 0x80 {
+                return Err(XmlErrorKind::InvalidName);
+            }
+            let (cp, len) = decode_utf8_at(raw, i).map_err(|()| XmlErrorKind::InvalidUtf8)?;
+            if !is_name_char(cp) {
+                return Err(XmlErrorKind::InvalidName);
+            }
+            i += len;
         }
-        i += len;
     }
     if let Some(c) = colon_pos {
         Ok((Some(&raw[..c]), &raw[c + 1..]))
@@ -795,19 +871,30 @@ fn scan_name(input: &[u8], pos: usize) -> Result<usize, (XmlErrorKind, usize)> {
     if pos >= input.len() {
         return Err((XmlErrorKind::UnexpectedEof, pos));
     }
-    let (first_cp, first_len) =
-        decode_utf8_at(input, pos).map_err(|()| (XmlErrorKind::InvalidUtf8, pos))?;
-    if !is_name_start_char(first_cp) {
-        return Err((XmlErrorKind::InvalidName, pos));
+    let b0 = input[pos];
+    let mut i = if b0 < 0x80 {
+        if ASCII_NAME_START_LUT[b0 as usize] == 0 {
+            return Err((XmlErrorKind::InvalidName, pos));
+        }
+        pos + 1
+    } else {
+        let (first_cp, first_len) =
+            decode_utf8_at(input, pos).map_err(|()| (XmlErrorKind::InvalidUtf8, pos))?;
+        if !is_name_start_char(first_cp) {
+            return Err((XmlErrorKind::InvalidName, pos));
+        }
+        pos + first_len
+    };
+    while i < input.len() && ASCII_NAME_CHAR_LUT[input[i] as usize] != 0 {
+        i += 1;
     }
-    let mut i = pos + first_len;
     while i < input.len() {
         let b = input[i];
+        if ASCII_NAME_CHAR_LUT[b as usize] != 0 {
+            i += 1;
+            continue;
+        }
         if b < 0x80 {
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.' || b == b':' {
-                i += 1;
-                continue;
-            }
             break;
         }
         let (cp, len) = decode_utf8_at(input, i).map_err(|()| (XmlErrorKind::InvalidUtf8, i))?;
@@ -1101,11 +1188,15 @@ fn starts_with_keyword_ci(bytes: &[u8], kw: &[u8]) -> bool {
     is_xml_space(next) || matches!(next, b'"' | b'\'' | b'>' | b'[')
 }
 
-/// Reusable scratch buffers for multi-file lint and format execution without per-file heap reallocations.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Reusable scratch buffers for multi-file lint, check, and format execution without per-file heap reallocations.
 #[derive(Debug, Default)]
 pub struct EngineScratch {
     pub(crate) output_buf: Vec<u8>,
     pub(crate) diagnostics: Vec<XmlError>,
+    frame_pool: Vec<XmlFrame<'static>>,
+    stack: Vec<XmlFrame<'static>>,
 }
 
 impl EngineScratch {
@@ -1116,38 +1207,333 @@ impl EngineScratch {
     }
 }
 
+fn reset_scratch_common(scratch: &mut EngineScratch) {
+    scratch.diagnostics.clear();
+    scratch.output_buf.clear();
+    if scratch.output_buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+        scratch.output_buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+    }
+}
+
+fn detach_empty_stack(mut stack: Vec<XmlFrame<'_>>) -> Vec<XmlFrame<'static>> {
+    stack.clear();
+    if stack.capacity() > MAX_DEPTH {
+        stack.shrink_to(MAX_DEPTH);
+    }
+    stack.into_iter().map(|_| unreachable!()).collect()
+}
+
+fn detach_frame_pool(mut pool: Vec<XmlFrame<'_>>) -> Vec<XmlFrame<'static>> {
+    pool.truncate(MAX_DEPTH);
+    if pool.capacity() > MAX_DEPTH {
+        pool.shrink_to(MAX_DEPTH);
+    }
+    pool.into_iter()
+        .map(|mut f| {
+            f.ns_bindings.clear();
+            if f.ns_bindings.capacity() > 8 {
+                f.ns_bindings.shrink_to(8);
+            }
+            let ns_bindings = f.ns_bindings.into_iter().map(|_| unreachable!()).collect();
+            XmlFrame {
+                raw_name: b"",
+                open_offset: 0,
+                open_line: 0,
+                open_col: 0,
+                default_ns: Cow::Borrowed(b""),
+                ns_bindings,
+                ns_map: None,
+                xml_space_preserve: false,
+                has_child_elements: false,
+                has_non_ws_text: false,
+                inline_mode: false,
+            }
+        })
+        .collect()
+}
+
+enum OutputSink<'b> {
+    Disabled,
+    Buffer(&'b mut Vec<u8>),
+    Compare {
+        expected: &'b [u8],
+        cursor: usize,
+        matched: bool,
+        max_out: usize,
+        last_byte: Option<u8>,
+    },
+}
+
+impl OutputSink<'_> {
+    #[inline]
+    fn is_active(&self) -> bool {
+        !matches!(self, OutputSink::Disabled)
+    }
+
+    #[inline]
+    fn needs_trailing_newline(&self) -> bool {
+        match self {
+            OutputSink::Disabled => false,
+            OutputSink::Buffer(buf) => !buf.is_empty() && !buf.ends_with(b"\n"),
+            OutputSink::Compare {
+                cursor, last_byte, ..
+            } => *cursor > 0 && *last_byte != Some(b'\n'),
+        }
+    }
+
+    #[inline]
+    fn is_complete_match(&self) -> bool {
+        match self {
+            OutputSink::Compare {
+                expected,
+                cursor,
+                matched,
+                ..
+            } => *matched && *cursor == expected.len(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn write_slice(&mut self, bytes: &[u8], max_bytes: usize) -> bool {
+        match self {
+            OutputSink::Disabled => true,
+            OutputSink::Buffer(buf) => BoundedVecRefSink::new(buf, max_bytes).write_slice(bytes),
+            OutputSink::Compare {
+                expected,
+                cursor,
+                matched,
+                max_out,
+                last_byte,
+            } => {
+                let limit = (*max_out).min(max_bytes);
+                let Some(new_cursor) = cursor.checked_add(bytes.len()) else {
+                    return false;
+                };
+                if new_cursor > limit {
+                    return false;
+                }
+                if *matched && expected.get(*cursor..new_cursor) != Some(bytes) {
+                    *matched = false;
+                }
+                *cursor = new_cursor;
+                if let Some(&last) = bytes.last() {
+                    *last_byte = Some(last);
+                }
+                true
+            }
+        }
+    }
+}
+
 /// Single-pass streaming XML 1.0 (Fifth Edition) + Namespaces in XML 1.0 engine.
 pub struct StreamingEngine<'a> {
     input: &'a [u8],
     config: &'a Config,
-    pos: usize,
-    stack: Vec<XmlFrame<'a>>,
-    diagnostics: Vec<XmlError>,
-    raw_attr_set: RawKeySet<'a>,
-    expanded_attr_set: KeySet<(Cow<'a, [u8]>, &'a [u8])>,
-    attrs_scratch: Vec<BufferedAttr<'a>>,
-    line_cursor: LineColCursor,
     out: Option<Vec<u8>>,
-    seen_root: bool,
-    root_closed: bool,
-    seen_doctype: bool,
 }
 
 impl<'a> StreamingEngine<'a> {
     pub fn new(input: &'a [u8], config: &'a Config, build_output: bool) -> Self {
         let max_out = config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
         let out = if build_output {
-            let init_cap = input.len().min(max_out).min(64 * 1024);
-            Some(Vec::with_capacity(init_cap))
+            let mut buf = Vec::new();
+            let init_cap = input.len().min(max_out);
+            if init_cap > 0 {
+                let _ = buf.try_reserve_exact(init_cap);
+            }
+            Some(buf)
         } else {
             None
         };
+        Self { input, config, out }
+    }
+
+    /// Runs the single-pass streaming validation (and optional formatting).
+    pub fn run(mut self) -> (Vec<XmlError>, Option<Vec<u8>>) {
+        let mut out_buf = self.out.take();
+        let diagnostics = {
+            let sink = match out_buf {
+                Some(ref mut buf) => OutputSink::Buffer(buf),
+                None => OutputSink::Disabled,
+            };
+            let mut core = EngineCore::new(
+                self.input,
+                self.config,
+                Vec::with_capacity(32),
+                Vec::new(),
+                Vec::new(),
+                sink,
+            );
+            core.execute();
+            core.diagnostics
+        };
+        let output = if diagnostics.is_empty() {
+            out_buf
+        } else {
+            None
+        };
+        (diagnostics, output)
+    }
+
+    /// Runs the single-pass engine reusing pre-allocated buffers in `scratch`.
+    /// Returns `true` when validation/formatting succeeded with zero diagnostics.
+    pub fn run_with_scratch(
+        input: &'a [u8],
+        config: &'a Config,
+        build_output: bool,
+        scratch: &mut EngineScratch,
+    ) -> bool {
+        reset_scratch_common(scratch);
+        let max_out = config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
+        if build_output {
+            if scratch.output_buf.capacity() > max_out {
+                scratch.output_buf.shrink_to(max_out);
+            }
+            let target_cap = input.len().min(max_out);
+            if scratch.output_buf.capacity() < target_cap {
+                let _ = scratch
+                    .output_buf
+                    .try_reserve_exact(target_cap - scratch.output_buf.len());
+            }
+        }
+
+        let mut stack: Vec<XmlFrame<'a>> = std::mem::take(&mut scratch.stack);
+        stack.clear();
+        if stack.capacity() < 32 {
+            stack.reserve(32);
+        }
+        let frame_pool: Vec<XmlFrame<'a>> = std::mem::take(&mut scratch.frame_pool);
+        let diagnostics = std::mem::take(&mut scratch.diagnostics);
+
+        let (diagnostics, frame_pool, stack) = {
+            let sink = if build_output {
+                OutputSink::Buffer(&mut scratch.output_buf)
+            } else {
+                OutputSink::Disabled
+            };
+            let mut core = EngineCore::new(input, config, stack, frame_pool, diagnostics, sink);
+            core.execute();
+            (core.diagnostics, core.frame_pool, core.stack)
+        };
+
+        scratch.diagnostics = diagnostics;
+        scratch.frame_pool = detach_frame_pool(frame_pool);
+        scratch.stack = detach_empty_stack(stack);
+        let ok = scratch.diagnostics.is_empty();
+        if !ok {
+            scratch.output_buf.clear();
+            if scratch.output_buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+                scratch.output_buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+            }
+        }
+        ok
+    }
+
+    /// Validates `input` and compares its streaming formatted output byte-for-byte against `input`
+    /// without allocating an output buffer.
+    pub fn check(input: &'a [u8], config: &'a Config) -> Result<bool, Vec<XmlError>> {
+        let max_out = config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
+        let mut core = EngineCore::new(
+            input,
+            config,
+            Vec::with_capacity(32),
+            Vec::new(),
+            Vec::new(),
+            OutputSink::Compare {
+                expected: input,
+                cursor: 0,
+                matched: true,
+                max_out,
+                last_byte: None,
+            },
+        );
+        core.execute();
+        if core.diagnostics.is_empty() {
+            Ok(core.out.is_complete_match())
+        } else {
+            Err(core.diagnostics)
+        }
+    }
+
+    /// Validates `input` and compares its streaming formatted output against `input`
+    /// reusing `scratch` with zero output buffer allocation.
+    pub fn check_with_scratch(
+        input: &'a [u8],
+        config: &'a Config,
+        scratch: &mut EngineScratch,
+    ) -> Result<bool, Vec<XmlError>> {
+        reset_scratch_common(scratch);
+        let max_out = config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
+        let mut stack: Vec<XmlFrame<'a>> = std::mem::take(&mut scratch.stack);
+        stack.clear();
+        if stack.capacity() < 32 {
+            stack.reserve(32);
+        }
+        let frame_pool: Vec<XmlFrame<'a>> = std::mem::take(&mut scratch.frame_pool);
+        let diagnostics = std::mem::take(&mut scratch.diagnostics);
+
+        let mut core = EngineCore::new(
+            input,
+            config,
+            stack,
+            frame_pool,
+            diagnostics,
+            OutputSink::Compare {
+                expected: input,
+                cursor: 0,
+                matched: true,
+                max_out,
+                last_byte: None,
+            },
+        );
+        core.execute();
+
+        let matched = core.out.is_complete_match();
+        scratch.frame_pool = detach_frame_pool(core.frame_pool);
+        scratch.stack = detach_empty_stack(core.stack);
+        if core.diagnostics.is_empty() {
+            scratch.diagnostics = core.diagnostics;
+            Ok(matched)
+        } else {
+            Err(core.diagnostics)
+        }
+    }
+}
+
+struct EngineCore<'a, 'b> {
+    input: &'a [u8],
+    config: &'a Config,
+    pos: usize,
+    stack: Vec<XmlFrame<'a>>,
+    frame_pool: Vec<XmlFrame<'a>>,
+    diagnostics: Vec<XmlError>,
+    raw_attr_set: RawKeySet<'a>,
+    expanded_attr_set: KeySet<(Cow<'a, [u8]>, &'a [u8])>,
+    attrs_scratch: Vec<BufferedAttr<'a>>,
+    line_cursor: LineColCursor,
+    out: OutputSink<'b>,
+    seen_root: bool,
+    root_closed: bool,
+    seen_doctype: bool,
+}
+
+impl<'a, 'b> EngineCore<'a, 'b> {
+    fn new(
+        input: &'a [u8],
+        config: &'a Config,
+        stack: Vec<XmlFrame<'a>>,
+        frame_pool: Vec<XmlFrame<'a>>,
+        diagnostics: Vec<XmlError>,
+        out: OutputSink<'b>,
+    ) -> Self {
         Self {
             input,
             config,
             pos: 0,
-            stack: Vec::with_capacity(32),
-            diagnostics: Vec::new(),
+            stack,
+            frame_pool,
+            diagnostics,
             raw_attr_set: RawKeySet::new(),
             expanded_attr_set: KeySet::new(),
             attrs_scratch: Vec::new(),
@@ -1159,59 +1545,57 @@ impl<'a> StreamingEngine<'a> {
         }
     }
 
-    /// Runs the single-pass engine reusing pre-allocated buffers in `scratch`.
-    /// Returns `true` when validation/formatting succeeded with zero diagnostics.
-    pub fn run_with_scratch(
-        input: &'a [u8],
-        config: &'a Config,
-        build_output: bool,
-        scratch: &mut EngineScratch,
-    ) -> bool {
-        const MAX_RETAINED_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
-        scratch.diagnostics.clear();
-        scratch.output_buf.clear();
-        if scratch.output_buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
-            scratch.output_buf.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
-        }
-
-        let max_out = config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
-        let out = if build_output {
-            let mut buf = std::mem::take(&mut scratch.output_buf);
-            if buf.capacity() > max_out {
-                buf.shrink_to(max_out);
-            }
-            let target_cap = input.len().min(max_out).min(64 * 1024);
-            if buf.capacity() < target_cap {
-                let _ = buf.try_reserve(target_cap - buf.capacity());
-            }
-            Some(buf)
+    #[inline]
+    fn alloc_frame(
+        &mut self,
+        raw_name: &'a [u8],
+        open_offset: usize,
+        default_ns: Cow<'a, [u8]>,
+        xml_space_preserve: bool,
+        inline_mode: bool,
+    ) -> XmlFrame<'a> {
+        if let Some(mut frame) = self.frame_pool.pop() {
+            frame.raw_name = raw_name;
+            frame.open_offset = open_offset;
+            frame.open_line = 0;
+            frame.open_col = 0;
+            frame.default_ns = default_ns;
+            frame.ns_bindings.clear();
+            frame.ns_map = None;
+            frame.xml_space_preserve = xml_space_preserve;
+            frame.has_child_elements = false;
+            frame.has_non_ws_text = false;
+            frame.inline_mode = inline_mode;
+            frame
         } else {
-            None
-        };
-
-        let mut engine = Self {
-            input,
-            config,
-            pos: 0,
-            stack: Vec::with_capacity(32),
-            diagnostics: std::mem::take(&mut scratch.diagnostics),
-            raw_attr_set: RawKeySet::new(),
-            expanded_attr_set: KeySet::new(),
-            attrs_scratch: Vec::new(),
-            line_cursor: LineColCursor::new(),
-            out,
-            seen_root: false,
-            root_closed: false,
-            seen_doctype: false,
-        };
-
-        engine.execute();
-
-        scratch.diagnostics = engine.diagnostics;
-        if let Some(buf) = engine.out {
-            scratch.output_buf = buf;
+            XmlFrame {
+                raw_name,
+                open_offset,
+                open_line: 0,
+                open_col: 0,
+                default_ns,
+                ns_bindings: Vec::new(),
+                ns_map: None,
+                xml_space_preserve,
+                has_child_elements: false,
+                has_non_ws_text: false,
+                inline_mode,
+            }
         }
-        scratch.diagnostics.is_empty()
+    }
+
+    #[inline]
+    fn release_frame(&mut self, mut frame: XmlFrame<'a>) {
+        if self.frame_pool.len() < MAX_DEPTH {
+            frame.raw_name = b"";
+            frame.default_ns = Cow::Borrowed(b"");
+            frame.ns_bindings.clear();
+            if frame.ns_bindings.capacity() > 8 {
+                frame.ns_bindings.shrink_to(8);
+            }
+            frame.ns_map = None;
+            self.frame_pool.push(frame);
+        }
     }
 
     fn emit_error(&mut self, kind: XmlErrorKind, msg: impl Into<String>, offset: usize) {
@@ -1243,10 +1627,9 @@ impl<'a> StreamingEngine<'a> {
     }
 
     fn write_bytes(&mut self, bytes: &[u8], offset: usize) -> bool {
-        if let Some(ref mut out) = self.out {
+        if self.out.is_active() {
             let max_out = self.config.max_output_bytes.min(DEFAULT_MAX_OUTPUT_BYTES);
-            let mut sink = BoundedVecRefSink::new(out, max_out);
-            if !sink.write_slice(bytes) {
+            if !self.out.write_slice(bytes, max_out) {
                 self.emit_error(
                     XmlErrorKind::OutputTooLarge,
                     format!(
@@ -1262,19 +1645,22 @@ impl<'a> StreamingEngine<'a> {
     }
 
     fn write_indent(&mut self, depth: usize, offset: usize) -> bool {
-        if self.out.is_none() || depth == 0 {
+        if !self.out.is_active() || depth == 0 {
             return true;
         }
         if self.config.use_tabs {
-            for _ in 0..depth {
-                if !self.write_bytes(b"\t", offset) {
+            const TABS: [u8; 512] = [b'\t'; 512];
+            let mut rem = depth;
+            while rem > 0 {
+                let chunk = rem.min(TABS.len());
+                if !self.write_bytes(&TABS[..chunk], offset) {
                     return false;
                 }
+                rem -= chunk;
             }
         } else {
-            let total = depth.saturating_mul(self.config.indent_width);
-            const SPACES: &[u8; 64] = &[b' '; 64];
-            let mut rem = total;
+            const SPACES: [u8; 512] = [b' '; 512];
+            let mut rem = depth.saturating_mul(self.config.indent_width);
             while rem > 0 {
                 let chunk = rem.min(SPACES.len());
                 if !self.write_bytes(&SPACES[..chunk], offset) {
@@ -1284,17 +1670,6 @@ impl<'a> StreamingEngine<'a> {
             }
         }
         true
-    }
-
-    /// Runs the single-pass streaming validation (and optional formatting).
-    pub fn run(mut self) -> (Vec<XmlError>, Option<Vec<u8>>) {
-        self.execute();
-        let output = if self.diagnostics.is_empty() {
-            self.out
-        } else {
-            None
-        };
-        (self.diagnostics, output)
     }
 
     fn execute(&mut self) {
@@ -1356,6 +1731,7 @@ impl<'a> StreamingEngine<'a> {
                     open_line,
                     open_col,
                 ));
+                self.release_frame(unclosed);
             } else if !self.seen_root {
                 self.emit_error(
                     XmlErrorKind::MissingRootElement,
@@ -1365,10 +1741,12 @@ impl<'a> StreamingEngine<'a> {
             }
         }
 
-        if let Some(ref mut out) = self.out {
-            if !out.is_empty() && !out.ends_with(b"\n") {
-                let _ = self.write_bytes(b"\n", self.pos);
-            }
+        if self.diagnostics.is_empty() && self.out.needs_trailing_newline() {
+            let _ = self.write_bytes(b"\n", self.pos);
+        }
+
+        while let Some(frame) = self.stack.pop() {
+            self.release_frame(frame);
         }
     }
 
@@ -1779,7 +2157,7 @@ impl<'a> StreamingEngine<'a> {
         }
 
         self.pos = i;
-        if self.out.is_some() {
+        if self.out.is_active() {
             let preserve = self.current_preserve_whitespace();
             let depth = self.stack.len();
             if !preserve && depth > 0 && !self.write_indent(depth, start) {
@@ -1803,7 +2181,7 @@ impl<'a> StreamingEngine<'a> {
             if self.input[i] == b'-' && i + 1 < len && self.input[i + 1] == b'-' {
                 if i + 2 < len && self.input[i + 2] == b'>' {
                     self.pos = i + 3;
-                    if self.out.is_some() {
+                    if self.out.is_active() {
                         let preserve = self.current_preserve_whitespace();
                         let depth = self.stack.len();
                         if !preserve && depth > 0 && !self.write_indent(depth, start) {
@@ -2133,7 +2511,7 @@ impl<'a> StreamingEngine<'a> {
                 }
                 if self.input[i..].starts_with(b"<!--") {
                     let saved = self.pos;
-                    let saved_out = self.out.take();
+                    let saved_out = std::mem::replace(&mut self.out, OutputSink::Disabled);
                     self.pos = i;
                     let ok = self.parse_comment();
                     self.out = saved_out;
@@ -2144,7 +2522,7 @@ impl<'a> StreamingEngine<'a> {
                     self.pos = saved;
                 } else if self.input[i..].starts_with(b"<?") {
                     let saved = self.pos;
-                    let saved_out = self.out.take();
+                    let saved_out = std::mem::replace(&mut self.out, OutputSink::Disabled);
                     self.pos = i;
                     let ok = self.parse_pi();
                     self.out = saved_out;
@@ -2645,7 +3023,7 @@ impl<'a> StreamingEngine<'a> {
         let tag_end = i;
 
         if is_empty_element && elem_prefix.is_none() && attrs.is_empty() {
-            if self.out.is_some() {
+            if self.out.is_active() {
                 let depth = self.stack.len();
                 if !parent_preserve
                     && !parent_inline
@@ -2677,19 +3055,13 @@ impl<'a> StreamingEngine<'a> {
             .last()
             .map(|f| f.default_ns.clone())
             .unwrap_or(Cow::Borrowed(b""));
-        let mut frame = XmlFrame {
+        let mut frame = self.alloc_frame(
             raw_name,
-            open_offset: tag_start,
-            open_line: 0,
-            open_col: 0,
-            default_ns: inherited_default_ns,
-            ns_bindings: Vec::new(),
-            ns_map: None,
-            xml_space_preserve: parent_preserve,
-            has_child_elements: false,
-            has_non_ws_text: false,
-            inline_mode: parent_preserve || parent_inline,
-        };
+            tag_start,
+            inherited_default_ns,
+            parent_preserve,
+            parent_preserve || parent_inline,
+        );
 
         // Pass 1 over buffered attributes: apply xmlns / xmlns:prefix bindings and xml:space
         let mut has_prefixed_non_xmlns_attr = false;
@@ -2848,7 +3220,7 @@ impl<'a> StreamingEngine<'a> {
         }
 
         // Bounded lookahead for mixed content or inline leaf when formatting
-        if self.out.is_some()
+        if self.out.is_active()
             && !is_empty_element
             && !frame.inline_mode
             && self.lookahead_is_inline_or_mixed(tag_end, raw_name, self.stack.len())
@@ -2857,7 +3229,7 @@ impl<'a> StreamingEngine<'a> {
         }
 
         // Stream formatted output for this start/empty tag if enabled
-        if self.out.is_some() {
+        if self.out.is_active() {
             let depth = self.stack.len();
             if !parent_preserve
                 && !parent_inline
@@ -2907,6 +3279,7 @@ impl<'a> StreamingEngine<'a> {
             if self.stack.is_empty() {
                 self.root_closed = true;
             }
+            self.release_frame(frame);
         } else {
             self.stack.push(frame);
         }
@@ -2970,10 +3343,11 @@ impl<'a> StreamingEngine<'a> {
                 tag_start,
                 tag_end,
             );
+            self.release_frame(frame);
             return false;
         }
 
-        if self.out.is_some() {
+        if self.out.is_active() {
             let depth = self.stack.len();
             let parent_preserve = self.current_preserve_whitespace();
             let parent_inline = self.stack.last().is_some_and(|f| f.inline_mode);
@@ -2982,19 +3356,23 @@ impl<'a> StreamingEngine<'a> {
                 && !frame.xml_space_preserve
                 && !self.write_indent(depth, tag_start)
             {
+                self.release_frame(frame);
                 return false;
             }
             if !self.write_bytes(b"</", tag_start)
                 || !self.write_bytes(raw_name, tag_start)
                 || !self.write_bytes(b">", tag_start)
             {
+                self.release_frame(frame);
                 return false;
             }
             if !parent_preserve && !parent_inline && !self.write_bytes(b"\n", tag_start) {
+                self.release_frame(frame);
                 return false;
             }
         }
 
+        self.release_frame(frame);
         self.pos = tag_end;
         if self.stack.is_empty() {
             self.root_closed = true;
@@ -3107,7 +3485,7 @@ impl<'a> StreamingEngine<'a> {
             }
         }
 
-        if self.out.is_some() {
+        if self.out.is_active() {
             let preserve = self.current_preserve_whitespace();
             let inline = self.stack.last().is_some_and(|f| f.inline_mode);
             let slice = &self.input[start..i];
@@ -3137,11 +3515,11 @@ impl<'a> StreamingEngine<'a> {
         true
     }
 
-    fn lookup_prefix<'b>(
-        &'b self,
+    fn lookup_prefix<'f>(
+        &'f self,
         prefix: &[u8],
-        current_frame: &'b XmlFrame<'a>,
-    ) -> Option<&'b Cow<'a, [u8]>> {
+        current_frame: &'f XmlFrame<'a>,
+    ) -> Option<&'f Cow<'a, [u8]>> {
         if prefix == b"xml" {
             return Some(&XML_NS_COW);
         }
@@ -3269,4 +3647,90 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_frame_pool_reuses_ns_bindings_allocation() {
+        let cfg = Config::default();
+        let doc = b"<root xmlns:a=\"urn:a\"><a:item xmlns:b=\"urn:b\" b:k=\"1\"/></root>";
+        let mut scratch = EngineScratch::new();
+        assert!(StreamingEngine::run_with_scratch(
+            doc,
+            &cfg,
+            false,
+            &mut scratch
+        ));
+        assert_eq!(scratch.frame_pool.len(), 2);
+        let ptr0 = scratch.frame_pool[0].ns_bindings.as_ptr() as usize;
+        let ptr1 = scratch.frame_pool[1].ns_bindings.as_ptr() as usize;
+        assert_eq!(scratch.frame_pool[0].ns_bindings.capacity(), 8);
+        assert_eq!(scratch.frame_pool[1].ns_bindings.capacity(), 8);
+
+        assert_eq!(
+            StreamingEngine::check_with_scratch(doc, &cfg, &mut scratch),
+            Ok(false)
+        );
+        let after_ptrs = [
+            scratch.frame_pool[0].ns_bindings.as_ptr() as usize,
+            scratch.frame_pool[1].ns_bindings.as_ptr() as usize,
+        ];
+        assert!(after_ptrs.contains(&ptr0) && after_ptrs.contains(&ptr1));
+    }
+
+    #[test]
+    fn test_no_spurious_trailing_newline_after_diagnostic() {
+        let tight_3 = Config {
+            max_output_bytes: 3,
+            ..Config::default()
+        };
+        let tight_4 = Config {
+            max_output_bytes: 4,
+            ..Config::default()
+        };
+
+        // Step 3 error with full 4-byte output buffer: must not emit spurious OutputTooLarge.
+        let malformed = b"<a>x</b>";
+        let (lint_errs, _) = StreamingEngine::new(malformed, &tight_4, false).run();
+        let (fmt_errs, fmt_out) = StreamingEngine::new(malformed, &tight_4, true).run();
+        let chk_errs = StreamingEngine::check(malformed, &tight_4).unwrap_err();
+        assert!(fmt_out.is_none());
+        assert_eq!(lint_errs.len(), 1);
+        assert_eq!(lint_errs[0].kind, XmlErrorKind::MismatchedClosingTag);
+        assert_eq!(fmt_errs, lint_errs);
+        assert_eq!(chk_errs, lint_errs);
+
+        // Step 4 error (unclosed element) with full 24-byte output buffer: must not emit OutputTooLarge.
+        let tight_24 = Config {
+            max_output_bytes: 24,
+            ..Config::default()
+        };
+        let unclosed = b"<a xml:space=\"preserve\">";
+        let (lint_u, _) = StreamingEngine::new(unclosed, &tight_24, false).run();
+        let (fmt_u, _) = StreamingEngine::new(unclosed, &tight_24, true).run();
+        let chk_u = StreamingEngine::check(unclosed, &tight_24).unwrap_err();
+        assert_eq!(lint_u.len(), 1);
+        assert_eq!(lint_u[0].kind, XmlErrorKind::UnclosedElement);
+        assert_eq!(fmt_u, lint_u);
+        assert_eq!(chk_u, lint_u);
+
+        // OutputTooLarge already emitted mid-parse: must not emit a second OutputTooLarge on trailing LF.
+        let overflowed = b"<a>hello</a>";
+        let (fmt_o, _) = StreamingEngine::new(overflowed, &tight_3, true).run();
+        let chk_o = StreamingEngine::check(overflowed, &tight_3).unwrap_err();
+        assert_eq!(fmt_o.len(), 1);
+        assert_eq!(fmt_o[0].kind, XmlErrorKind::OutputTooLarge);
+        assert_eq!(chk_o, fmt_o);
+
+        // Valid document whose trailing newline exceeds max_output_bytes still reports OutputTooLarge.
+        let valid_4 = b"<a/>";
+        let (fmt_v, _) = StreamingEngine::new(valid_4, &tight_4, true).run();
+        let chk_v = StreamingEngine::check(valid_4, &tight_4).unwrap_err();
+        assert_eq!(fmt_v.len(), 1);
+        assert_eq!(fmt_v[0].kind, XmlErrorKind::OutputTooLarge);
+        assert_eq!(chk_v, fmt_v);
+    }
 }
