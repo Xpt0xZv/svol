@@ -167,6 +167,33 @@ pub fn format_xml_with_scratch<'a>(
     }
 }
 
+/// Validates `input` and checks whether it is already byte-identical to its formatted form
+/// in a single streaming pass without allocating a formatted output buffer.
+///
+/// # Examples
+///
+/// ```
+/// use svol::{check_xml, Config};
+///
+/// let cfg = Config::default();
+/// assert_eq!(check_xml(b"<root>\n  <child/>\n</root>\n", &cfg).unwrap(), true);
+/// assert_eq!(check_xml(b"<root><child/></root>", &cfg).unwrap(), false);
+/// assert!(check_xml(b"<root>", &cfg).is_err());
+/// ```
+pub fn check_xml(input: &[u8], config: &Config) -> Result<bool, Vec<XmlError>> {
+    StreamingEngine::check(input, config)
+}
+
+/// Validates `input` and checks whether it is already byte-identical to its formatted form
+/// reusing `scratch` without allocating a formatted output buffer.
+pub fn check_xml_with_scratch(
+    input: &[u8],
+    config: &Config,
+    scratch: &mut EngineScratch,
+) -> Result<bool, Vec<XmlError>> {
+    StreamingEngine::check_with_scratch(input, config, scratch)
+}
+
 /// Returns `true` if `path` has a supported XML family extension
 /// (`.xml`, `.xsd`, `.xsl`, `.xslt`, `.svg`, `.plist`, `.xhtml`, `.csproj`, `.pom`).
 ///
@@ -245,9 +272,18 @@ pub fn read_file_bounded_into(
             1,
         ));
     }
-    let cap = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let cap = if meta.is_file() {
+        (meta.len() as usize).min(max_bytes)
+    } else {
+        max_bytes.min(64 * 1024)
+    };
     if buf.capacity() < cap {
-        buf.reserve(cap);
+        buf.try_reserve_exact(cap - buf.len()).map_err(|_| {
+            XmlError::io(&io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "failed to reserve file read buffer",
+            ))
+        })?;
     }
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(buf)
@@ -255,6 +291,9 @@ pub fn read_file_bounded_into(
     if buf.len() > max_bytes {
         let len = buf.len();
         buf.clear();
+        if buf.capacity() > MAX_RETAINED_BUF_BYTES {
+            buf.shrink_to(MAX_RETAINED_BUF_BYTES);
+        }
         return Err(XmlError::new(
             XmlErrorKind::InputTooLarge,
             format!(
@@ -579,5 +618,66 @@ mod tests {
         let errs = lint_xml(&deep, &cfg);
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].kind, XmlErrorKind::MaxDepthExceeded);
+    }
+
+    #[test]
+    fn test_check_xml_equivalence_and_zero_output_alloc() {
+        let mut scratch = EngineScratch::new();
+        let cases: &[&[u8]] = &[
+            b"<a/>\n",
+            b"<a/>",
+            b"<a>x</a>\n",
+            b"<a>x</a>\n\n",
+            b"\xEF\xBB\xBF<a/>\n",
+            b"<!DOCTYPE a [<!-- c --><?pi v?>]>\n<a>\n  <b/>\n</a>\n",
+            b"<!DOCTYPE a [<!-- c --><?pi v?>]><a><b/></a>",
+            b"<root   b=\"2\" a=\"1\"><b></root>",
+            b"<root xmlns:p=\"urn:p\"><p:child p:k=\"1\"/></root>\n",
+        ];
+        let cfgs = [
+            Config::default(),
+            Config {
+                sort_attributes: true,
+                use_tabs: true,
+                ..Config::default()
+            },
+            Config {
+                max_output_bytes: 8,
+                ..Config::default()
+            },
+        ];
+        for cfg in &cfgs {
+            for &input in cases {
+                let oracle = format_xml(input, cfg).map(|o| o == input);
+                assert_eq!(check_xml(input, cfg), oracle);
+                assert_eq!(check_xml_with_scratch(input, cfg, &mut scratch), oracle);
+                assert_eq!(scratch.output_buf.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_qname_lut_edge_cases() {
+        let cfg = Config::default();
+        for bad_qname in [
+            &b"<:a/>"[..],
+            b"<a:/>",
+            b"<a:b:c/>",
+            b"<a::b/>",
+            b"<a :b=\"1\"/>",
+            b"<a b:=\"1\"/>",
+            b"<a b:c:d=\"1\"/>",
+        ] {
+            let errs = lint_xml(bad_qname, &cfg);
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].kind, XmlErrorKind::InvalidQName);
+        }
+        for bad_name in [&b"<1a/>"[..], b"<a:1b xmlns:a=\"urn:a\"/>"] {
+            let errs = lint_xml(bad_name, &cfg);
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].kind, XmlErrorKind::InvalidName);
+        }
+        let unicode_qname = "<caf\u{e9}:na\u{ef}ve xmlns:caf\u{e9}=\"urn:u\"/>";
+        assert!(lint_xml(unicode_qname.as_bytes(), &cfg).is_empty());
     }
 }
