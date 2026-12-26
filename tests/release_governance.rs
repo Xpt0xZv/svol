@@ -889,6 +889,14 @@ fn validate_workflow_common(file_name: &str, content: &str) -> Result<(), String
                 (indent, clean, None)
             };
 
+        if step_dash_indent.is_some()
+            && (mapping_part.starts_with('{') || mapping_part.starts_with('['))
+        {
+            return Err(format!(
+                "{file_name}:{line_no}: flow-style sequence item `{mapping_part}` is disallowed"
+            ));
+        }
+
         if let Some((raw_key, raw_val)) = mapping_part.split_once(':') {
             let key = unquote_yaml_scalar(raw_key);
             let val = raw_val.trim();
@@ -1002,6 +1010,8 @@ fn validate_workflow_common(file_name: &str, content: &str) -> Result<(), String
 struct StepSummary {
     id: Option<String>,
     if_cond: Option<String>,
+    uses: Option<String>,
+    continue_on_error: Option<String>,
     env: BTreeMap<String, String>,
     run_inline: Option<String>,
     run_body: Vec<String>,
@@ -1010,6 +1020,7 @@ struct StepSummary {
 #[derive(Debug, Default)]
 struct JobSummary {
     if_cond: Option<String>,
+    continue_on_error: Option<String>,
     needs: Vec<String>,
     permissions: BTreeMap<String, String>,
     environment_name: Option<String>,
@@ -1017,6 +1028,20 @@ struct JobSummary {
     matrix_includes: Vec<BTreeMap<String, String>>,
     steps: Vec<StepSummary>,
     raw_lines: Vec<String>,
+}
+
+fn coe_disabled(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(s) => s.eq_ignore_ascii_case("false"),
+    }
+}
+
+fn active_run_lines(run_body: &[String]) -> impl Iterator<Item = &str> {
+    run_body
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !l.trim_start().starts_with('#'))
 }
 
 fn parse_inline_yaml_list(val: &str) -> Vec<String> {
@@ -1085,6 +1110,14 @@ fn apply_step_field(step: &mut StepSummary, key: &str, val: &str) -> bool {
         }
         "if" => {
             step.if_cond = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
+        "uses" => {
+            step.uses = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
+        "continue-on-error" => {
+            step.continue_on_error = Some(unquote_yaml_scalar(val).to_string());
             false
         }
         "run" => {
@@ -1190,6 +1223,10 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
                 match key {
                     "if" => {
                         job.if_cond = Some(unquote_yaml_scalar(val).to_string());
+                        sub_section = None;
+                    }
+                    "continue-on-error" => {
+                        job.continue_on_error = Some(unquote_yaml_scalar(val).to_string());
                         sub_section = None;
                     }
                     "needs" => {
@@ -1387,9 +1424,9 @@ fn finish_install_action_step(job_name: &str, step: InstallActionStep) -> Result
             "release.yml:{line_no}: `{job_name}` `taiki-e/install-action` (from line {uses_line}): {msg}"
         ));
     }
-    if step.saw_checksum && step.checksum_val.as_deref() != Some("true") {
+    if !step.saw_checksum || step.checksum_val.as_deref() != Some("true") {
         return Err(format!(
-            "release.yml:{uses_line}: `{job_name}` `taiki-e/install-action` `checksum` must be `true`, got {:?}",
+            "release.yml:{uses_line}: `{job_name}` `taiki-e/install-action` step must set `with.checksum: true`, got {:?}",
             step.checksum_val
         ));
     }
@@ -1399,6 +1436,7 @@ fn finish_install_action_step(job_name: &str, step: InstallActionStep) -> Result
 fn validate_install_action_steps(content: &str) -> Result<(), String> {
     let mut in_jobs = false;
     let mut current_job: Option<String> = None;
+    let mut job_prop_indent: Option<usize> = None;
     let mut steps_key_indent: Option<usize> = None;
     let mut current_step: Option<InstallActionStep> = None;
     let mut block_scalar: Option<(usize, Option<usize>)> = None;
@@ -1442,6 +1480,7 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
             }
             in_jobs = clean == "jobs:";
             current_job = None;
+            job_prop_indent = None;
             steps_key_indent = None;
             continue;
         }
@@ -1456,6 +1495,7 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
                     build_binaries_count += 1;
                 }
             }
+            job_prop_indent = None;
             steps_key_indent = None;
             if let Some(job_id) = clean.strip_suffix(':') {
                 current_job = Some(unquote_yaml_scalar(job_id).to_string());
@@ -1477,6 +1517,10 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
             }
         }
 
+        if current_step.is_none() && indent > 2 && !is_seq_item && job_prop_indent.is_none() {
+            job_prop_indent = Some(indent);
+        }
+
         let (key_col, mapping_part, step_dash_indent) = if clean == "-" {
             (indent, "", Some(indent))
         } else if let Some(after_dash) = clean.strip_prefix("- ") {
@@ -1486,6 +1530,14 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
         } else {
             (indent, clean, None)
         };
+
+        if step_dash_indent.is_some()
+            && (mapping_part.starts_with('{') || mapping_part.starts_with('['))
+        {
+            return Err(format!(
+                "release.yml:{line_no}: flow-style sequence item `{mapping_part}` is disallowed"
+            ));
+        }
 
         if let Some(si) = steps_key_indent {
             if let Some(dash_indent) = step_dash_indent {
@@ -1539,7 +1591,16 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
             let key = unquote_yaml_scalar(raw_key);
             let val = raw_val.trim();
 
-            if current_step.is_none() && indent == 4 && key == "steps" && val.is_empty() {
+            if current_step.is_none()
+                && !is_seq_item
+                && job_prop_indent == Some(key_col)
+                && key.eq_ignore_ascii_case("steps")
+            {
+                if !val.is_empty() {
+                    return Err(format!(
+                        "release.yml:{line_no}: non-block `steps:` value `{val}` is disallowed"
+                    ));
+                }
                 steps_key_indent = Some(key_col);
                 continue;
             }
@@ -1566,14 +1627,34 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
                                         "block-scalar `fallback:` is disallowed".to_string(),
                                     ));
                                 } else {
-                                    let unq = unquote_yaml_scalar(val);
-                                    if unq != "none" {
-                                        step.bad_fallback = Some((
-                                            line_no,
-                                            format!("`fallback` must be `none`, got `{val}`"),
-                                        ));
+                                    match detect_unclosed_yaml_quote(val) {
+                                        Ok(Some(_)) => {
+                                            step.bad_fallback = Some((
+                                                line_no,
+                                                format!(
+                                                    "unclosed quoted `fallback:` scalar `{val}`"
+                                                ),
+                                            ));
+                                        }
+                                        Err(msg) => {
+                                            step.bad_fallback = Some((
+                                                line_no,
+                                                format!("invalid `fallback:`: {msg}"),
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            let unq = unquote_yaml_scalar(val);
+                                            if unq != "none" {
+                                                step.bad_fallback = Some((
+                                                    line_no,
+                                                    format!(
+                                                        "`fallback` must be `none`, got `{val}`"
+                                                    ),
+                                                ));
+                                            }
+                                            step.fallback_val = Some(unq.to_string());
+                                        }
                                     }
-                                    step.fallback_val = Some(unq.to_string());
                                 }
                             }
                         } else if key.eq_ignore_ascii_case("checksum") {
@@ -1590,19 +1671,52 @@ fn validate_install_action_steps(content: &str) -> Result<(), String> {
                                         "block-scalar `checksum:` is disallowed".to_string(),
                                     ));
                                 } else {
-                                    let unq = unquote_yaml_scalar(val);
-                                    if unq != "true" {
-                                        step.bad_checksum = Some((
-                                            line_no,
-                                            format!("`checksum` must be `true`, got `{val}`"),
-                                        ));
+                                    match detect_unclosed_yaml_quote(val) {
+                                        Ok(Some(_)) => {
+                                            step.bad_checksum = Some((
+                                                line_no,
+                                                format!(
+                                                    "unclosed quoted `checksum:` scalar `{val}`"
+                                                ),
+                                            ));
+                                        }
+                                        Err(msg) => {
+                                            step.bad_checksum = Some((
+                                                line_no,
+                                                format!("invalid `checksum:`: {msg}"),
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            let unq = unquote_yaml_scalar(val);
+                                            if unq != "true" {
+                                                step.bad_checksum = Some((
+                                                    line_no,
+                                                    format!(
+                                                        "`checksum` must be `true`, got `{val}`"
+                                                    ),
+                                                ));
+                                            }
+                                            step.checksum_val = Some(unq.to_string());
+                                        }
                                     }
-                                    step.checksum_val = Some(unq.to_string());
                                 }
                             }
                         }
                     } else if key_col == step_ki {
                         if key.eq_ignore_ascii_case("uses") {
+                            match detect_unclosed_yaml_quote(val) {
+                                Ok(Some(_)) => {
+                                    return Err(format!(
+                                        "release.yml:{line_no}: unclosed quoted `uses:` scalar `{val}`"
+                                    ));
+                                }
+                                Err(msg) => {
+                                    return Err(format!(
+                                        "release.yml:{line_no}: invalid `uses:` scalar `{val}`: {msg}"
+                                    ));
+                                }
+                                Ok(None) => {}
+                            }
                             let target = unquote_yaml_scalar(val);
                             let is_install_action = target
                                 .split_once('@')
@@ -1890,31 +2004,44 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
             attest_release.outputs.get("sha256sums_digest")
         ));
     }
-    let has_attest_checksum_step = attest_release.steps.iter().any(|step| {
-        step.if_cond.is_none()
-            && step.id.as_deref() == Some("checksums")
-            && step.run_body.iter().any(|l| l.contains("LC_ALL=C"))
-            && step.run_body.iter().any(|l| l.contains("sha256sum -c"))
-            && step.run_body.iter().any(|l| l.contains("^[0-9a-f]{64}$"))
-            && step
-                .run_body
-                .iter()
-                .any(|l| l.contains("sha256sums_digest="))
-            && step.run_body.iter().any(|l| l.contains("GITHUB_OUTPUT"))
-    });
-    if !has_attest_checksum_step {
-        return Err(
-            "release.yml `attest-release` must contain an unconditional `id: checksums` step computing and validating `sha256sums_digest` under `LC_ALL=C` into `GITHUB_OUTPUT`"
-                .to_string(),
-        );
+    if !coe_disabled(attest_release.continue_on_error.as_deref()) {
+        return Err(format!(
+            "release.yml `attest-release` must not set `continue-on-error: {:?}`",
+            attest_release.continue_on_error
+        ));
     }
-    if !attest_release
-        .raw_lines
+    let attest_checksum_idx = attest_release
+        .steps
         .iter()
-        .any(|l| l.contains("actions/attest-build-provenance"))
-    {
+        .position(|step| {
+            step.if_cond.is_none()
+                && coe_disabled(step.continue_on_error.as_deref())
+                && step.id.as_deref() == Some("checksums")
+                && active_run_lines(&step.run_body).any(|l| l.contains("LC_ALL=C"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sum -c"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("^[0-9a-f]{64}$"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sums_digest="))
+                && active_run_lines(&step.run_body).any(|l| l.contains("GITHUB_OUTPUT"))
+        })
+        .ok_or_else(|| {
+            "release.yml `attest-release` must contain an unconditional non-continue-on-error `id: checksums` step computing and validating `sha256sums_digest` under `LC_ALL=C` into `GITHUB_OUTPUT`"
+                .to_string()
+        })?;
+    let attest_action_idx = attest_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .map(|u| u.contains("attest-build-provenance@"))
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            "release.yml `attest-release` must invoke `actions/attest-build-provenance`".to_string()
+        })?;
+    if attest_checksum_idx >= attest_action_idx {
         return Err(
-            "release.yml `attest-release` must invoke `actions/attest-build-provenance`"
+            "release.yml `attest-release` `id: checksums` step must precede `actions/attest-build-provenance`"
                 .to_string(),
         );
     }
@@ -1969,37 +2096,51 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
             gh_release.permissions
         ));
     }
-    let has_gh_release_digest_verify = gh_release.steps.iter().any(|step| {
-        step.if_cond.is_none()
-            && step.env.get("EXPECTED_SUMS_DIGEST").map(String::as_str)
-                == Some("${{ needs.attest-release.outputs.sha256sums_digest }}")
-            && step.run_body.iter().any(|l| l.contains("LC_ALL=C"))
-            && step.run_body.iter().any(|l| l.contains("sha256sum -c"))
-            && step
-                .run_body
-                .iter()
-                .any(|l| l.contains("EXPECTED_SUMS_DIGEST"))
-            && step.run_body.iter().any(|l| l.contains("^[0-9a-f]{64}$"))
-            && step.run_body.iter().any(|l| l.contains("actual_digest"))
-            && step.run_body.iter().any(|l| {
-                l.contains("!=")
-                    && l.contains("actual_digest")
-                    && l.contains("EXPECTED_SUMS_DIGEST")
-            })
-    });
-    if !has_gh_release_digest_verify {
-        return Err(
-            "release.yml `github-release` must contain an unconditional step binding `EXPECTED_SUMS_DIGEST` from `needs.attest-release.outputs.sha256sums_digest` and verifying `LC_ALL=C`, `sha256sum -c`, `^[0-9a-f]{64}$`, and `actual_digest != EXPECTED_SUMS_DIGEST`"
-                .to_string(),
-        );
+    if !coe_disabled(gh_release.continue_on_error.as_deref()) {
+        return Err(format!(
+            "release.yml `github-release` must not set `continue-on-error: {:?}`",
+            gh_release.continue_on_error
+        ));
     }
-    if !gh_release
-        .raw_lines
+    let gh_verify_idx = gh_release
+        .steps
         .iter()
-        .any(|l| l.contains("softprops/action-gh-release"))
-    {
+        .position(|step| {
+            step.if_cond.is_none()
+                && coe_disabled(step.continue_on_error.as_deref())
+                && step.env.get("EXPECTED_SUMS_DIGEST").map(String::as_str)
+                    == Some("${{ needs.attest-release.outputs.sha256sums_digest }}")
+                && active_run_lines(&step.run_body).any(|l| l.contains("LC_ALL=C"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sum -c"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("EXPECTED_SUMS_DIGEST"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("^[0-9a-f]{64}$"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("actual_digest"))
+                && active_run_lines(&step.run_body).any(|l| {
+                    l.contains("!=")
+                        && l.contains("actual_digest")
+                        && l.contains("EXPECTED_SUMS_DIGEST")
+                })
+        })
+        .ok_or_else(|| {
+            "release.yml `github-release` must contain an unconditional non-continue-on-error step binding `EXPECTED_SUMS_DIGEST` from `needs.attest-release.outputs.sha256sums_digest` and verifying `LC_ALL=C`, `sha256sum -c`, `^[0-9a-f]{64}$`, and `actual_digest != EXPECTED_SUMS_DIGEST`"
+                .to_string()
+        })?;
+    let gh_publish_idx = gh_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .map(|u| u.contains("action-gh-release@"))
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            "release.yml `github-release` must invoke `softprops/action-gh-release`".to_string()
+        })?;
+    if gh_verify_idx >= gh_publish_idx {
         return Err(
-            "release.yml `github-release` must invoke `softprops/action-gh-release`".to_string(),
+            "release.yml `github-release` `EXPECTED_SUMS_DIGEST` verify step must precede `softprops/action-gh-release`"
+                .to_string(),
         );
     }
     if gh_release
@@ -2009,6 +2150,27 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
     {
         return Err(
             "release.yml `github-release` must NOT invoke `actions/attest-build-provenance`"
+                .to_string(),
+        );
+    }
+
+    // 2c. build-binaries must package LICENSE-MIT and LICENSE-APACHE in both 7z and tar archives
+    let build_binaries = jobs
+        .get("build-binaries")
+        .ok_or_else(|| "release.yml missing `build-binaries` job".to_string())?;
+    let has_license_packaging = build_binaries.steps.iter().any(|step| {
+        step.if_cond.is_none()
+            && coe_disabled(step.continue_on_error.as_deref())
+            && active_run_lines(&step.run_body).any(|l| {
+                l.contains("7z") && l.contains("LICENSE-MIT") && l.contains("LICENSE-APACHE")
+            })
+            && active_run_lines(&step.run_body).any(|l| {
+                l.contains("tar") && l.contains("LICENSE-MIT") && l.contains("LICENSE-APACHE")
+            })
+    });
+    if !has_license_packaging {
+        return Err(
+            "release.yml `build-binaries` must unconditionally package `LICENSE-MIT` and `LICENSE-APACHE` in both `7z` and `tar` archives"
                 .to_string(),
         );
     }
@@ -3824,13 +3986,19 @@ jobs:
             .unwrap_err()
             .contains("fallback: none"));
 
-        let checksum_false = release_yml.replace(
-            "          fallback: none",
-            "          fallback: none\n          checksum: false",
-        );
+        let checksum_false =
+            release_yml.replace("          checksum: true", "          checksum: false");
         assert!(validate_release_workflow(&checksum_false)
             .unwrap_err()
             .contains("checksum"));
+
+        // F-369f88b6: dropping checksum: true from taiki-e/install-action must fail
+        let missing_checksum_true = release_yml
+            .replace("          checksum: true\n", "")
+            .replace("          checksum: true\r\n", "");
+        assert!(validate_release_workflow(&missing_checksum_true)
+            .unwrap_err()
+            .contains("checksum: true"));
 
         let dup_fallback = release_yml.replace(
             "          fallback: none",
@@ -3842,16 +4010,41 @@ jobs:
 
         let flow_install_with = release_yml
             .replace(
-                "        with:\n          tool: cargo-zigbuild\n          fallback: none",
-                "        with: { tool: cargo-zigbuild, fallback: none }",
+                "        with:\n          tool: cargo-zigbuild\n          fallback: none\n          checksum: true",
+                "        with: { tool: cargo-zigbuild, fallback: none, checksum: true }",
             )
             .replace(
-                "        with:\r\n          tool: cargo-zigbuild\r\n          fallback: none",
-                "        with: { tool: cargo-zigbuild, fallback: none }",
+                "        with:\r\n          tool: cargo-zigbuild\r\n          fallback: none\r\n          checksum: true",
+                "        with: { tool: cargo-zigbuild, fallback: none, checksum: true }",
             );
         assert!(validate_release_workflow(&flow_install_with)
             .unwrap_err()
             .contains("non-block `with:`"));
+
+        // F-1f333f0e: 6-space-indented job props with unhardened step, and unclosed `"none`
+        let six_space_unhardened = format!(
+            "{release_yml}\n  extra-job:\n      runs-on: ubuntu-latest\n      steps:\n        - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c\n          with:\n            tool: ripgrep\n"
+        );
+        assert!(validate_release_workflow(&six_space_unhardened)
+            .unwrap_err()
+            .contains("fallback: none"));
+        let unclosed_fallback_quote = release_yml.replace("fallback: none", "fallback: \"none");
+        assert!(validate_release_workflow(&unclosed_fallback_quote)
+            .unwrap_err()
+            .contains("unclosed quoted"));
+
+        // F-545133de: flow-style sequence item `- { uses: taiki-e/install-action@..., with: { checksum: false } }`
+        let flow_install_seq_item = format!(
+            "{release_yml}\n      - {{ uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c, with: {{ checksum: false }} }}\n"
+        );
+        assert!(
+            validate_workflow_common("release.yml", &flow_install_seq_item)
+                .unwrap_err()
+                .contains("flow-style sequence item")
+        );
+        assert!(validate_install_action_steps(&flow_install_seq_item)
+            .unwrap_err()
+            .contains("flow-style sequence item"));
 
         // Regression: (e) missing outputs.sha256sums_digest or weakened digest verification
         let missing_attest_output = release_yml
@@ -3882,6 +4075,75 @@ jobs:
         assert!(validate_release_workflow(&dropped_gh_cmp)
             .unwrap_err()
             .contains("actual_digest != EXPECTED_SUMS_DIGEST"));
+
+        // F-2aa5250b / F-f15b51be: swapped step order, continue-on-error: true, and commented-out `!=`
+        let attest_step_marker = "      - name: Attest SLSA Build Provenance\n";
+        let attest_step_marker_crlf = "      - name: Attest SLSA Build Provenance\r\n";
+        let swapped_attest = if let Some((head, rest)) = release_yml.split_once(attest_step_marker)
+        {
+            let gen_marker = "      - name: Generate SHA256SUMS\n";
+            let (before_gen, from_gen) = head.split_once(gen_marker).unwrap();
+            let gh_marker = "\n  github-release:\n";
+            let (attest_step, after_attest) = rest.split_once(gh_marker).unwrap();
+            format!(
+                "{before_gen}{attest_step_marker}{attest_step}\n{gen_marker}{from_gen}{gh_marker}{after_attest}"
+            )
+        } else {
+            let (head, rest) = release_yml.split_once(attest_step_marker_crlf).unwrap();
+            let gen_marker = "      - name: Generate SHA256SUMS\r\n";
+            let (before_gen, from_gen) = head.split_once(gen_marker).unwrap();
+            let gh_marker = "\r\n  github-release:\r\n";
+            let (attest_step, after_attest) = rest.split_once(gh_marker).unwrap();
+            format!(
+                "{before_gen}{attest_step_marker_crlf}{attest_step}\r\n{gen_marker}{from_gen}{gh_marker}{after_attest}"
+            )
+        };
+        assert!(validate_release_workflow(&swapped_attest)
+            .unwrap_err()
+            .contains("must precede `actions/attest-build-provenance`"));
+
+        let coe_true_step = release_yml
+            .replace(
+                "      - name: Generate SHA256SUMS\n        id: checksums",
+                "      - name: Generate SHA256SUMS\n        continue-on-error: true\n        id: checksums",
+            )
+            .replace(
+                "      - name: Generate SHA256SUMS\r\n        id: checksums",
+                "      - name: Generate SHA256SUMS\r\n        continue-on-error: true\r\n        id: checksums",
+            );
+        assert!(validate_release_workflow(&coe_true_step)
+            .unwrap_err()
+            .contains("non-continue-on-error"));
+
+        let coe_true_job = release_yml
+            .replace(
+                "  github-release:\n    name: Publish GitHub Release",
+                "  github-release:\n    name: Publish GitHub Release\n    continue-on-error: true",
+            )
+            .replace(
+                "  github-release:\r\n    name: Publish GitHub Release",
+                "  github-release:\r\n    name: Publish GitHub Release\r\n    continue-on-error: true",
+            );
+        assert!(validate_release_workflow(&coe_true_job)
+            .unwrap_err()
+            .contains("continue-on-error"));
+
+        let commented_gh_cmp = release_yml.replace(
+            "if [[ \"${actual_digest}\" != \"${EXPECTED_SUMS_DIGEST}\" ]]; then",
+            "# if [[ \"${actual_digest}\" != \"${EXPECTED_SUMS_DIGEST}\" ]]; then",
+        );
+        assert!(validate_release_workflow(&commented_gh_cmp)
+            .unwrap_err()
+            .contains("actual_digest != EXPECTED_SUMS_DIGEST"));
+
+        // F-e064ecf7: dropping LICENSE-APACHE from 7z archive packaging line must fail
+        let missing_zip_apache = release_yml.replace(
+            "7z a -tzip \"../dist/${pkg_name}.zip\" svol.exe README.md LICENSE-MIT LICENSE-APACHE",
+            "7z a -tzip \"../dist/${pkg_name}.zip\" svol.exe README.md LICENSE-MIT",
+        );
+        assert!(validate_release_workflow(&missing_zip_apache)
+            .unwrap_err()
+            .contains("LICENSE-APACHE"));
 
         // Regression: adding id-token: write to publish-crates-io
         let crates_io_id_token = release_yml.replace(

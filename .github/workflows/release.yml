@@ -142,6 +142,7 @@ jobs:
         with:
           tool: cargo-zigbuild
           fallback: none
+          checksum: true
 
       - name: Build release binary
         shell: bash
