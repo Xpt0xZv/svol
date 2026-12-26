@@ -1437,8 +1437,13 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
         );
     }
 
-    // All three publish/release jobs must enforce exact push tag guard
-    for publish_job_name in ["github-release", "publish-pypi", "publish-crates-io"] {
+    // All four attest/publish/release jobs must enforce exact push tag guard
+    for publish_job_name in [
+        "attest-release",
+        "github-release",
+        "publish-pypi",
+        "publish-crates-io",
+    ] {
         let j = jobs
             .get(publish_job_name)
             .ok_or_else(|| format!("release.yml missing `{publish_job_name}` job"))?;
@@ -1469,14 +1474,113 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
         }
     }
 
-    // 2. github-release must gate on verify-release-gate, build-binaries, AND validate-pypi-dists
-    let gh_release = jobs
-        .get("github-release")
-        .ok_or_else(|| "release.yml missing `github-release` job".to_string())?;
+    // 1b. build-binaries `taiki-e/install-action` step must set `fallback: none`
+    let build_binaries = jobs
+        .get("build-binaries")
+        .ok_or_else(|| "release.yml missing `build-binaries` job".to_string())?;
+    let mut in_install_action = false;
+    let mut saw_install_action = false;
+    let mut install_action_fallback_none = false;
+    for line in &build_binaries.raw_lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("- ") {
+            in_install_action = false;
+        }
+        if trimmed.starts_with("uses: taiki-e/install-action@") {
+            saw_install_action = true;
+            in_install_action = true;
+        } else if in_install_action && trimmed == "fallback: none" {
+            install_action_fallback_none = true;
+        }
+    }
+    if !saw_install_action || !install_action_fallback_none {
+        return Err(
+            "release.yml `build-binaries` `taiki-e/install-action` step must set `fallback: none`"
+                .to_string(),
+        );
+    }
+
+    // 2a. attest-release must hold attestation scopes only (no `contents: write`) in `github-release` environment
+    let attest_release = jobs
+        .get("attest-release")
+        .ok_or_else(|| "release.yml missing `attest-release` job".to_string())?;
+    if attest_release.environment_name.as_deref() != Some("github-release") {
+        return Err(format!(
+            "release.yml `attest-release` must target `environment: github-release`, got {:?}",
+            attest_release.environment_name
+        ));
+    }
     for required_need in [
         "verify-release-gate",
         "build-binaries",
         "validate-pypi-dists",
+    ] {
+        if !attest_release.needs.iter().any(|n| n == required_need) {
+            return Err(format!(
+                "release.yml `attest-release.needs` missing `{required_need}` (found {:?})",
+                attest_release.needs
+            ));
+        }
+    }
+    if attest_release.permissions.len() != 3
+        || attest_release
+            .permissions
+            .get("contents")
+            .map(String::as_str)
+            != Some("read")
+        || attest_release
+            .permissions
+            .get("id-token")
+            .map(String::as_str)
+            != Some("write")
+        || attest_release
+            .permissions
+            .get("attestations")
+            .map(String::as_str)
+            != Some("write")
+    {
+        return Err(format!(
+            "release.yml `attest-release.permissions` must be strictly `contents: read`, `id-token: write`, `attestations: write`, got {:?}",
+            attest_release.permissions
+        ));
+    }
+    if !attest_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("actions/attest-build-provenance"))
+    {
+        return Err(
+            "release.yml `attest-release` must invoke `actions/attest-build-provenance`"
+                .to_string(),
+        );
+    }
+    if attest_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("softprops/action-gh-release"))
+    {
+        return Err(
+            "release.yml `attest-release` must NOT invoke `softprops/action-gh-release`"
+                .to_string(),
+        );
+    }
+
+    // 2b. github-release must gate on verify-release-gate, build-binaries, validate-pypi-dists, AND attest-release
+    //     with strictly `contents: write` in `github-release` environment and digest verification
+    let gh_release = jobs
+        .get("github-release")
+        .ok_or_else(|| "release.yml missing `github-release` job".to_string())?;
+    if gh_release.environment_name.as_deref() != Some("github-release") {
+        return Err(format!(
+            "release.yml `github-release` must target `environment: github-release`, got {:?}",
+            gh_release.environment_name
+        ));
+    }
+    for required_need in [
+        "verify-release-gate",
+        "build-binaries",
+        "validate-pypi-dists",
+        "attest-release",
     ] {
         if !gh_release.needs.iter().any(|n| n == required_need) {
             return Err(format!(
@@ -1484,6 +1588,50 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
                 gh_release.needs
             ));
         }
+    }
+    if gh_release.permissions.contains_key("id-token")
+        || gh_release.permissions.contains_key("attestations")
+    {
+        return Err(format!(
+            "release.yml `github-release` must NOT grant `id-token` or `attestations`, got {:?}",
+            gh_release.permissions
+        ));
+    }
+    if gh_release.permissions.len() != 1
+        || gh_release.permissions.get("contents").map(String::as_str) != Some("write")
+    {
+        return Err(format!(
+            "release.yml `github-release.permissions` must be strictly `contents: write`, got {:?}",
+            gh_release.permissions
+        ));
+    }
+    let has_sums_digest_binding = gh_release.raw_lines.iter().any(|line| {
+        line.trim() == "EXPECTED_SUMS_DIGEST: ${{ needs.attest-release.outputs.sha256sums_digest }}"
+    });
+    if !has_sums_digest_binding {
+        return Err(
+            "release.yml `github-release` must bind `EXPECTED_SUMS_DIGEST: ${{ needs.attest-release.outputs.sha256sums_digest }}`"
+                .to_string(),
+        );
+    }
+    if !gh_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("softprops/action-gh-release"))
+    {
+        return Err(
+            "release.yml `github-release` must invoke `softprops/action-gh-release`".to_string(),
+        );
+    }
+    if gh_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("actions/attest-build-provenance"))
+    {
+        return Err(
+            "release.yml `github-release` must NOT invoke `actions/attest-build-provenance`"
+                .to_string(),
+        );
     }
 
     // 3. publish-crates-io restricted to environment: crates-io + CARGO_REGISTRY_TOKEN + contents: read ONLY (no id-token: write)
@@ -3143,7 +3291,7 @@ jobs:
             .unwrap_err()
             .contains("concurrency.group"));
 
-        // Regression: removing tag push guard on github-release
+        // Regression: removing tag push guard on attest-release
         let missing_tag_guard = release_yml.replacen(
             "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
             "if: startsWith(github.ref, 'refs/tags/v')",
@@ -3151,7 +3299,7 @@ jobs:
         );
         assert!(validate_release_workflow(&missing_tag_guard)
             .unwrap_err()
-            .contains("github-release.if"));
+            .contains("attest-release.if"));
 
         // Regression: removing cargo test --locked --all-targets from verify-release-gate
         let missing_test_gate = release_yml.replace(
@@ -3185,7 +3333,7 @@ jobs:
             .unwrap_err()
             .contains("yanked"));
 
-        // Regression: dropping validate-pypi-dists from github-release needs
+        // Regression: dropping validate-pypi-dists from attest-release needs
         let missing_pypi_gate = release_yml.replace(
             "needs: [verify-release-gate, build-binaries, validate-pypi-dists]",
             "needs: [verify-release-gate, build-binaries]",
@@ -3193,6 +3341,63 @@ jobs:
         assert!(validate_release_workflow(&missing_pypi_gate)
             .unwrap_err()
             .contains("validate-pypi-dists"));
+
+        // Regression: (a) adding id-token: write to github-release
+        let gh_release_id_token = release_yml
+            .replace(
+                "    permissions:\n      contents: write\n    steps:",
+                "    permissions:\n      contents: write\n      id-token: write\n    steps:",
+            )
+            .replace(
+                "    permissions:\r\n      contents: write\r\n    steps:",
+                "    permissions:\r\n      contents: write\r\n      id-token: write\r\n    steps:",
+            );
+        assert!(validate_release_workflow(&gh_release_id_token)
+            .unwrap_err()
+            .contains("id-token"));
+
+        // Regression: (b) removing attest-release from github-release needs
+        let missing_attest_need = release_yml.replace(
+            "needs: [verify-release-gate, build-binaries, validate-pypi-dists, attest-release]",
+            "needs: [verify-release-gate, build-binaries, validate-pypi-dists]",
+        );
+        assert!(validate_release_workflow(&missing_attest_need)
+            .unwrap_err()
+            .contains("attest-release"));
+
+        // Regression: (c) removing environment: from attest-release or github-release
+        let attest_no_env = release_yml
+            .replace(
+                "    environment:\n      name: github-release\n    permissions:\n      contents: read",
+                "    permissions:\n      contents: read",
+            )
+            .replace(
+                "    environment:\r\n      name: github-release\r\n    permissions:\r\n      contents: read",
+                "    permissions:\r\n      contents: read",
+            );
+        assert!(validate_release_workflow(&attest_no_env)
+            .unwrap_err()
+            .contains("`attest-release` must target `environment: github-release`"));
+        let gh_release_no_env = release_yml
+            .replace(
+                "    environment:\n      name: github-release\n      url: https://github.com/Xpt0xZv/svol/releases\n",
+                "",
+            )
+            .replace(
+                "    environment:\r\n      name: github-release\r\n      url: https://github.com/Xpt0xZv/svol/releases\r\n",
+                "",
+            );
+        assert!(validate_release_workflow(&gh_release_no_env)
+            .unwrap_err()
+            .contains("`github-release` must target `environment: github-release`"));
+
+        // Regression: (d) removing fallback: none from taiki-e/install-action
+        let missing_fallback_none = release_yml
+            .replace("          fallback: none\n", "")
+            .replace("          fallback: none\r\n", "");
+        assert!(validate_release_workflow(&missing_fallback_none)
+            .unwrap_err()
+            .contains("fallback: none"));
 
         // Regression: adding id-token: write to publish-crates-io
         let crates_io_id_token = release_yml.replace(

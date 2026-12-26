@@ -141,6 +141,7 @@ jobs:
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-zigbuild
+          fallback: none
 
       - name: Build release binary
         shell: bash
@@ -432,16 +433,20 @@ jobs:
           print(f"OK: Verified 8 wheels and 1 sdist for svol v{expected_ver}.")
           PY
 
-  github-release:
-    name: Attest SLSA Provenance & Publish GitHub Release
+  attest-release:
+    name: Attest SLSA Provenance
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [verify-release-gate, build-binaries, validate-pypi-dists]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment:
+      name: github-release
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
+    outputs:
+      sha256sums_digest: ${{ steps.checksums.outputs.sha256sums_digest }}
     steps:
       - name: Download all release archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -451,17 +456,30 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS
+        id: checksums
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           cd release-assets
-          sha256sum svol-* | sort -k2 > SHA256SUMS
+          archives=(svol-*)
+          if [[ "${#archives[@]}" -ne 8 ]]; then
+            echo "::error::Expected 8 release archives matching svol-*, found ${#archives[@]}"
+            exit 1
+          fi
+          LC_ALL=C sha256sum -- "${archives[@]}" | LC_ALL=C sort -k2,2 > SHA256SUMS
           line_count=$(wc -l < SHA256SUMS | tr -d ' ')
           if [[ "${line_count}" -ne 8 ]]; then
             echo "::error::Expected 8 release archive checksums in SHA256SUMS, found ${line_count}"
             exit 1
           fi
           sha256sum -c SHA256SUMS
+          digest=$(LC_ALL=C sha256sum -- SHA256SUMS | awk '{print $1}')
+          if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid SHA256SUMS digest computed: ${digest}"
+            exit 1
+          fi
+          printf 'sha256sums_digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
           cat SHA256SUMS
 
       - name: Attest SLSA Build Provenance
@@ -470,6 +488,56 @@ jobs:
           subject-path: |
             release-assets/svol-*
             release-assets/SHA256SUMS
+
+  github-release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-release-gate, build-binaries, validate-pypi-dists, attest-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-release
+      url: https://github.com/Xpt0xZv/svol/releases
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Regenerate and Verify SHA256SUMS
+        shell: bash
+        env:
+          EXPECTED_SUMS_DIGEST: ${{ needs.attest-release.outputs.sha256sums_digest }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd release-assets
+          archives=(svol-*)
+          if [[ "${#archives[@]}" -ne 8 ]]; then
+            echo "::error::Expected 8 release archives matching svol-*, found ${#archives[@]}"
+            exit 1
+          fi
+          LC_ALL=C sha256sum -- "${archives[@]}" | LC_ALL=C sort -k2,2 > SHA256SUMS
+          line_count=$(wc -l < SHA256SUMS | tr -d ' ')
+          if [[ "${line_count}" -ne 8 ]]; then
+            echo "::error::Expected 8 release archive checksums in SHA256SUMS, found ${line_count}"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+          if [[ ! "${EXPECTED_SUMS_DIGEST}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid or missing EXPECTED_SUMS_DIGEST from attest-release"
+            exit 1
+          fi
+          actual_digest=$(LC_ALL=C sha256sum -- SHA256SUMS | awk '{print $1}')
+          if [[ "${actual_digest}" != "${EXPECTED_SUMS_DIGEST}" ]]; then
+            echo "::error::SHA256SUMS digest mismatch: expected ${EXPECTED_SUMS_DIGEST}, got ${actual_digest}"
+            exit 1
+          fi
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
