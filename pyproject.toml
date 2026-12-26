@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "svol"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency, single-pass streaming XML 1.0 (Fifth Edition) + Namespaces in XML 1.0 linter, formatter, and LSP server"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
+### Added
+- Zero-output-allocation XML format verification (`check_xml`, `check_xml_with_scratch` via `OutputSink::Compare`), enabling `svol check` to validate and verify byte-identical formatting for files and stdin in a single pass without allocating a formatted output buffer (#17).
+- Opt-in `std`-only throughput and latency benchmark suite (`tests/perf_bench.rs`) and differential parity/regression suite (`tests/perf_parity.rs`) verifying byte-exact equivalence across `format_xml*`, `lint_xml*`, `check_xml*`, and the CLI (#17).
+
+### Changed
+- Added `EngineScratch` frame-pool reuse across elements and invocations (bounded by `MAX_RETAINED_SCRATCH_BYTES` and `MAX_DEPTH`) and 256-entry ASCII lookup tables (`ASCII_NAME_START_LUT`, `ASCII_NAME_CHAR_LUT`) with UTF-8 fallback for XML Name/QName validation (#17).
+- Improved CLI multi-file throughput and memory behavior via Longest Processing Time (`size_hint` descending) worker scheduling with deterministic output ordering, `PARALLEL_BYTES_THRESHOLD` (256 KiB) gating for small workloads, SMT-aware default thread sizing on `x86_64`, and `try_reserve_exact` with bounded capacity shrinkage in `read_file_bounded_into` (#17).
+
+### Fixed
+- Removed the invalid `pip` ecosystem entry from `.github/dependabot.yml` for zero-dependency maturin builds (#13).
+
+### Security
+- Updated full-length 40-character commit SHA pins across CI, CodeQL, release, and Scorecard workflows: `github/codeql-action` to `v4.39.7` (addressing `GHSA-r4rr-x8p7-qv2x` and updating the default CodeQL CLI bundle to `2.27.7` for `GHSA-xxjw-29hm-5vc9`), `taiki-e/install-action` to `v2.91.3`, `softprops/action-gh-release` to `v3.0.6`, and `dtolnay/rust-toolchain` (`v1`) (#13, #16, #19).
+- Split release SLSA provenance attestation (`attest-release` with `contents: read`, `id-token: write`, and `attestations: write` in the dedicated `github-release-attest` environment) from GitHub Release publishing (`github-release` with `contents: write` only in the `github-release` environment), with deterministic `LC_ALL=C` `SHA256SUMS` recomputation and fail-closed `EXPECTED_SUMS_DIGEST` handoff (#19).
+- Configured `taiki-e/install-action` with `fallback: none` and explicit `checksum: true` to enforce manifest checksum verification and avoid `cargo-binstall` token fallback (#19).
+- Expanded `tests/release_governance.rs` to enforce Dependabot config validity, pairwise distinct release deployment environments, attestation/release job isolation, `SHA256SUMS` digest handoff and step ordering, per-step `install-action` checksum enforcement, `continue-on-error` rejection, and dual-license (`LICENSE-MIT` and `LICENSE-APACHE`) archive packaging (#13, #19).
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
@@ -34,5 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terminal escape, control character, and BiDi override sanitization (`sanitize_for_terminal`) across all emitted diagnostics and paths (`CWE-150` / `CWE-451`).
 - Hardened LSP `Content-Length` framing and UTF-16 incremental sync (`CWE-444` / `CWE-400` / `CWE-125`): rejects duplicate `Content-Length` headers, `Transfer-Encoding`, oversized headers, upfront pre-allocation OOM, inverted/out-of-bounds ranges, and UTF-16 surrogate-pair splits (`utf16_range_to_byte_offsets`).
 
-[Unreleased]: https://github.com/Xpt0xZv/svol/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Xpt0xZv/svol/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Xpt0xZv/svol/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Xpt0xZv/svol/releases/tag/v0.1.0
