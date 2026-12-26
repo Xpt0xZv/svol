@@ -889,6 +889,14 @@ fn validate_workflow_common(file_name: &str, content: &str) -> Result<(), String
                 (indent, clean, None)
             };
 
+        if step_dash_indent.is_some()
+            && (mapping_part.starts_with('{') || mapping_part.starts_with('['))
+        {
+            return Err(format!(
+                "{file_name}:{line_no}: flow-style sequence item `{mapping_part}` is disallowed"
+            ));
+        }
+
         if let Some((raw_key, raw_val)) = mapping_part.split_once(':') {
             let key = unquote_yaml_scalar(raw_key);
             let val = raw_val.trim();
@@ -1000,7 +1008,11 @@ fn validate_workflow_common(file_name: &str, content: &str) -> Result<(), String
 
 #[derive(Debug, Default)]
 struct StepSummary {
+    id: Option<String>,
     if_cond: Option<String>,
+    uses: Option<String>,
+    continue_on_error: Option<String>,
+    env: BTreeMap<String, String>,
     run_inline: Option<String>,
     run_body: Vec<String>,
 }
@@ -1008,12 +1020,28 @@ struct StepSummary {
 #[derive(Debug, Default)]
 struct JobSummary {
     if_cond: Option<String>,
+    continue_on_error: Option<String>,
     needs: Vec<String>,
     permissions: BTreeMap<String, String>,
     environment_name: Option<String>,
+    outputs: BTreeMap<String, String>,
     matrix_includes: Vec<BTreeMap<String, String>>,
     steps: Vec<StepSummary>,
     raw_lines: Vec<String>,
+}
+
+fn coe_disabled(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(s) => s.eq_ignore_ascii_case("false"),
+    }
+}
+
+fn active_run_lines(run_body: &[String]) -> impl Iterator<Item = &str> {
+    run_body
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !l.trim_start().starts_with('#'))
 }
 
 fn parse_inline_yaml_list(val: &str) -> Vec<String> {
@@ -1076,8 +1104,20 @@ fn parse_top_level_concurrency_group(content: &str) -> Option<String> {
 
 fn apply_step_field(step: &mut StepSummary, key: &str, val: &str) -> bool {
     match key {
+        "id" => {
+            step.id = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
         "if" => {
             step.if_cond = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
+        "uses" => {
+            step.uses = Some(unquote_yaml_scalar(val).to_string());
+            false
+        }
+        "continue-on-error" => {
+            step.continue_on_error = Some(unquote_yaml_scalar(val).to_string());
             false
         }
         "run" => {
@@ -1098,6 +1138,7 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
     let mut current_job: Option<String> = None;
     let mut sub_section: Option<&'static str> = None;
     let mut in_matrix_include = false;
+    let mut in_step_env = false;
     // (base_indent, content_indent, is_step_run_block)
     let mut block_scalar: Option<(usize, Option<usize>, bool)> = None;
 
@@ -1144,6 +1185,7 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
             current_job = None;
             sub_section = None;
             in_matrix_include = false;
+            in_step_env = false;
             continue;
         }
         if !in_jobs {
@@ -1157,6 +1199,7 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
                 current_job = Some(name);
                 sub_section = None;
                 in_matrix_include = false;
+                in_step_env = false;
             }
             continue;
         }
@@ -1173,12 +1216,17 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
 
         if indent == 4 {
             in_matrix_include = false;
+            in_step_env = false;
             if let Some((k, v)) = clean.split_once(':') {
                 let key = unquote_yaml_scalar(k);
                 let val = v.trim();
                 match key {
                     "if" => {
                         job.if_cond = Some(unquote_yaml_scalar(val).to_string());
+                        sub_section = None;
+                    }
+                    "continue-on-error" => {
+                        job.continue_on_error = Some(unquote_yaml_scalar(val).to_string());
                         sub_section = None;
                     }
                     "needs" => {
@@ -1206,6 +1254,13 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
                             sub_section = Some("environment");
                         } else {
                             job.environment_name = Some(unquote_yaml_scalar(val).to_string());
+                            sub_section = None;
+                        }
+                    }
+                    "outputs" => {
+                        if val.is_empty() {
+                            sub_section = Some("outputs");
+                        } else {
                             sub_section = None;
                         }
                     }
@@ -1249,6 +1304,14 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
                     }
                 }
             }
+            Some("outputs") if indent == 6 => {
+                if let Some((k, v)) = clean.split_once(':') {
+                    job.outputs.insert(
+                        unquote_yaml_scalar(k).to_string(),
+                        unquote_yaml_scalar(v).to_string(),
+                    );
+                }
+            }
             Some("strategy") => {
                 if indent == 8 && clean == "include:" {
                     in_matrix_include = true;
@@ -1276,6 +1339,7 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
             }
             Some("steps") => {
                 if indent == 6 {
+                    in_step_env = false;
                     if let Some(after_dash) = clean.strip_prefix("- ") {
                         let mut step = StepSummary::default();
                         if let Some((k, v)) = after_dash.trim_start_matches(' ').split_once(':') {
@@ -1285,10 +1349,23 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
                         job.steps.push(step);
                     }
                 } else if indent == 8 {
+                    in_step_env = false;
+                    if let Some((k, v)) = clean.split_once(':') {
+                        let key = unquote_yaml_scalar(k);
+                        let val = v.trim();
+                        if key == "env" && val.is_empty() {
+                            in_step_env = true;
+                        } else if let Some(step) = job.steps.last_mut() {
+                            entered_step_run_block = apply_step_field(step, key, val);
+                        }
+                    }
+                } else if indent == 10 && in_step_env {
                     if let Some((k, v)) = clean.split_once(':') {
                         if let Some(step) = job.steps.last_mut() {
-                            entered_step_run_block =
-                                apply_step_field(step, unquote_yaml_scalar(k), v.trim());
+                            step.env.insert(
+                                unquote_yaml_scalar(k).to_string(),
+                                unquote_yaml_scalar(v).to_string(),
+                            );
                         }
                     }
                 }
@@ -1304,6 +1381,400 @@ fn parse_workflow_jobs(content: &str) -> BTreeMap<String, JobSummary> {
     }
 
     jobs
+}
+
+#[derive(Debug, Default)]
+struct InstallActionStep {
+    dash_indent: usize,
+    key_indent: Option<usize>,
+    uses_line: Option<usize>,
+    saw_with: bool,
+    in_with: bool,
+    with_key_indent: Option<usize>,
+    bad_with: Option<(usize, String)>,
+    saw_fallback: bool,
+    fallback_val: Option<String>,
+    bad_fallback: Option<(usize, String)>,
+    saw_checksum: bool,
+    checksum_val: Option<String>,
+    bad_checksum: Option<(usize, String)>,
+}
+
+fn finish_install_action_step(job_name: &str, step: InstallActionStep) -> Result<bool, String> {
+    let Some(uses_line) = step.uses_line else {
+        return Ok(false);
+    };
+    if let Some((line_no, msg)) = step.bad_with {
+        return Err(format!(
+            "release.yml:{line_no}: `{job_name}` `taiki-e/install-action` (from line {uses_line}): {msg}"
+        ));
+    }
+    if let Some((line_no, msg)) = step.bad_fallback {
+        return Err(format!(
+            "release.yml:{line_no}: `{job_name}` `taiki-e/install-action` (from line {uses_line}): {msg}"
+        ));
+    }
+    if !step.saw_with || !step.saw_fallback || step.fallback_val.as_deref() != Some("none") {
+        return Err(format!(
+            "release.yml:{uses_line}: `{job_name}` `taiki-e/install-action` step must set `with.fallback: none`"
+        ));
+    }
+    if let Some((line_no, msg)) = step.bad_checksum {
+        return Err(format!(
+            "release.yml:{line_no}: `{job_name}` `taiki-e/install-action` (from line {uses_line}): {msg}"
+        ));
+    }
+    if !step.saw_checksum || step.checksum_val.as_deref() != Some("true") {
+        return Err(format!(
+            "release.yml:{uses_line}: `{job_name}` `taiki-e/install-action` step must set `with.checksum: true`, got {:?}",
+            step.checksum_val
+        ));
+    }
+    Ok(true)
+}
+
+fn validate_install_action_steps(content: &str) -> Result<(), String> {
+    let mut in_jobs = false;
+    let mut current_job: Option<String> = None;
+    let mut job_prop_indent: Option<usize> = None;
+    let mut steps_key_indent: Option<usize> = None;
+    let mut current_step: Option<InstallActionStep> = None;
+    let mut block_scalar: Option<(usize, Option<usize>)> = None;
+    let mut build_binaries_count = 0usize;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some((base_indent, content_indent)) = block_scalar {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+            let still_in_block = match content_indent {
+                None => indent > base_indent,
+                Some(ci) => indent >= ci,
+            };
+            if still_in_block {
+                block_scalar = Some((base_indent, content_indent.or(Some(indent))));
+                continue;
+            }
+            block_scalar = None;
+        }
+
+        let trimmed_start = raw_line.trim_start_matches(' ');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - trimmed_start.len();
+        let clean = strip_yaml_comment(trimmed_start).trim_end();
+        if clean.is_empty() {
+            continue;
+        }
+        let is_seq_item = clean == "-" || clean.starts_with("- ");
+
+        if indent == 0 {
+            if let Some(step) = current_step.take() {
+                let job = current_job.as_deref().unwrap_or("");
+                if finish_install_action_step(job, step)? && job == "build-binaries" {
+                    build_binaries_count += 1;
+                }
+            }
+            in_jobs = clean == "jobs:";
+            current_job = None;
+            job_prop_indent = None;
+            steps_key_indent = None;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+
+        if indent == 2 {
+            if let Some(step) = current_step.take() {
+                let job = current_job.as_deref().unwrap_or("");
+                if finish_install_action_step(job, step)? && job == "build-binaries" {
+                    build_binaries_count += 1;
+                }
+            }
+            job_prop_indent = None;
+            steps_key_indent = None;
+            if let Some(job_id) = clean.strip_suffix(':') {
+                current_job = Some(unquote_yaml_scalar(job_id).to_string());
+            } else {
+                current_job = None;
+            }
+            continue;
+        }
+
+        if let Some(si) = steps_key_indent {
+            if indent < si || (indent == si && !is_seq_item) {
+                if let Some(step) = current_step.take() {
+                    let job = current_job.as_deref().unwrap_or("");
+                    if finish_install_action_step(job, step)? && job == "build-binaries" {
+                        build_binaries_count += 1;
+                    }
+                }
+                steps_key_indent = None;
+            }
+        }
+
+        if current_step.is_none() && indent > 2 && !is_seq_item && job_prop_indent.is_none() {
+            job_prop_indent = Some(indent);
+        }
+
+        let (key_col, mapping_part, step_dash_indent) = if clean == "-" {
+            (indent, "", Some(indent))
+        } else if let Some(after_dash) = clean.strip_prefix("- ") {
+            let trimmed_after = after_dash.trim_start_matches(' ');
+            let extra_spaces = after_dash.len() - trimmed_after.len();
+            (indent + 2 + extra_spaces, trimmed_after, Some(indent))
+        } else {
+            (indent, clean, None)
+        };
+
+        if step_dash_indent.is_some()
+            && (mapping_part.starts_with('{') || mapping_part.starts_with('['))
+        {
+            return Err(format!(
+                "release.yml:{line_no}: flow-style sequence item `{mapping_part}` is disallowed"
+            ));
+        }
+
+        if let Some(si) = steps_key_indent {
+            if let Some(dash_indent) = step_dash_indent {
+                let starts_new_step = match current_step {
+                    None => dash_indent >= si,
+                    Some(ref step) => dash_indent <= step.dash_indent,
+                };
+                if starts_new_step {
+                    if let Some(step) = current_step.take() {
+                        let job = current_job.as_deref().unwrap_or("");
+                        if finish_install_action_step(job, step)? && job == "build-binaries" {
+                            build_binaries_count += 1;
+                        }
+                    }
+                    let init_key_indent = if mapping_part.is_empty() {
+                        None
+                    } else {
+                        Some(key_col)
+                    };
+                    current_step = Some(InstallActionStep {
+                        dash_indent,
+                        key_indent: init_key_indent,
+                        ..InstallActionStep::default()
+                    });
+                }
+            }
+        }
+
+        if let Some(ref mut step) = current_step {
+            if step.in_with {
+                let wi = step.with_key_indent.unwrap_or(step.dash_indent);
+                if indent <= wi {
+                    step.in_with = false;
+                    step.with_key_indent = None;
+                } else if clean.starts_with('{')
+                    || clean.starts_with('&')
+                    || clean.starts_with('*')
+                    || clean.starts_with('!')
+                    || clean.starts_with('?')
+                {
+                    if step.bad_with.is_none() {
+                        step.bad_with =
+                            Some((line_no, format!("disallowed `with:` construct `{clean}`")));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if let Some((raw_key, raw_val)) = mapping_part.split_once(':') {
+            let key = unquote_yaml_scalar(raw_key);
+            let val = raw_val.trim();
+
+            if current_step.is_none()
+                && !is_seq_item
+                && job_prop_indent == Some(key_col)
+                && key.eq_ignore_ascii_case("steps")
+            {
+                if !val.is_empty() {
+                    return Err(format!(
+                        "release.yml:{line_no}: non-block `steps:` value `{val}` is disallowed"
+                    ));
+                }
+                steps_key_indent = Some(key_col);
+                continue;
+            }
+
+            if let Some(ref mut step) = current_step {
+                if indent > step.dash_indent || step_dash_indent == Some(step.dash_indent) {
+                    let step_ki = *step.key_indent.get_or_insert(key_col);
+                    if step.in_with {
+                        let wi = step.with_key_indent.unwrap_or(step_ki);
+                        if key_col <= wi {
+                            step.in_with = false;
+                            step.with_key_indent = None;
+                        } else if key.eq_ignore_ascii_case("fallback") {
+                            if step.saw_fallback {
+                                if step.bad_fallback.is_none() {
+                                    step.bad_fallback =
+                                        Some((line_no, "duplicate `fallback:` key".to_string()));
+                                }
+                            } else {
+                                step.saw_fallback = true;
+                                if is_yaml_block_indicator(val) {
+                                    step.bad_fallback = Some((
+                                        line_no,
+                                        "block-scalar `fallback:` is disallowed".to_string(),
+                                    ));
+                                } else {
+                                    match detect_unclosed_yaml_quote(val) {
+                                        Ok(Some(_)) => {
+                                            step.bad_fallback = Some((
+                                                line_no,
+                                                format!(
+                                                    "unclosed quoted `fallback:` scalar `{val}`"
+                                                ),
+                                            ));
+                                        }
+                                        Err(msg) => {
+                                            step.bad_fallback = Some((
+                                                line_no,
+                                                format!("invalid `fallback:`: {msg}"),
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            let unq = unquote_yaml_scalar(val);
+                                            if unq != "none" {
+                                                step.bad_fallback = Some((
+                                                    line_no,
+                                                    format!(
+                                                        "`fallback` must be `none`, got `{val}`"
+                                                    ),
+                                                ));
+                                            }
+                                            step.fallback_val = Some(unq.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        } else if key.eq_ignore_ascii_case("checksum") {
+                            if step.saw_checksum {
+                                if step.bad_checksum.is_none() {
+                                    step.bad_checksum =
+                                        Some((line_no, "duplicate `checksum:` key".to_string()));
+                                }
+                            } else {
+                                step.saw_checksum = true;
+                                if is_yaml_block_indicator(val) {
+                                    step.bad_checksum = Some((
+                                        line_no,
+                                        "block-scalar `checksum:` is disallowed".to_string(),
+                                    ));
+                                } else {
+                                    match detect_unclosed_yaml_quote(val) {
+                                        Ok(Some(_)) => {
+                                            step.bad_checksum = Some((
+                                                line_no,
+                                                format!(
+                                                    "unclosed quoted `checksum:` scalar `{val}`"
+                                                ),
+                                            ));
+                                        }
+                                        Err(msg) => {
+                                            step.bad_checksum = Some((
+                                                line_no,
+                                                format!("invalid `checksum:`: {msg}"),
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            let unq = unquote_yaml_scalar(val);
+                                            if unq != "true" {
+                                                step.bad_checksum = Some((
+                                                    line_no,
+                                                    format!(
+                                                        "`checksum` must be `true`, got `{val}`"
+                                                    ),
+                                                ));
+                                            }
+                                            step.checksum_val = Some(unq.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if key_col == step_ki {
+                        if key.eq_ignore_ascii_case("uses") {
+                            match detect_unclosed_yaml_quote(val) {
+                                Ok(Some(_)) => {
+                                    return Err(format!(
+                                        "release.yml:{line_no}: unclosed quoted `uses:` scalar `{val}`"
+                                    ));
+                                }
+                                Err(msg) => {
+                                    return Err(format!(
+                                        "release.yml:{line_no}: invalid `uses:` scalar `{val}`: {msg}"
+                                    ));
+                                }
+                                Ok(None) => {}
+                            }
+                            let target = unquote_yaml_scalar(val);
+                            let is_install_action = target
+                                .split_once('@')
+                                .map(|(action_ref, _)| {
+                                    action_ref.eq_ignore_ascii_case("taiki-e/install-action")
+                                })
+                                .unwrap_or(false);
+                            if is_install_action {
+                                step.uses_line = Some(line_no);
+                            }
+                        } else if key.eq_ignore_ascii_case("with") {
+                            if step.saw_with {
+                                if step.bad_with.is_none() {
+                                    step.bad_with =
+                                        Some((line_no, "duplicate `with:` block".to_string()));
+                                }
+                            } else {
+                                step.saw_with = true;
+                                if !val.is_empty() {
+                                    step.bad_with = Some((
+                                        line_no,
+                                        format!("non-block `with:` value `{val}` is disallowed"),
+                                    ));
+                                } else {
+                                    step.in_with = true;
+                                    step.with_key_indent = Some(key_col);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_yaml_block_indicator(val) {
+                let block_base = if key == "run" {
+                    step_dash_indent.unwrap_or(indent)
+                } else {
+                    key_col
+                };
+                block_scalar = Some((block_base, None));
+            }
+        }
+    }
+
+    if let Some(step) = current_step {
+        let job = current_job.as_deref().unwrap_or("");
+        if finish_install_action_step(job, step)? && job == "build-binaries" {
+            build_binaries_count += 1;
+        }
+    }
+
+    if build_binaries_count < 1 {
+        return Err(
+            "release.yml `build-binaries` must contain at least one validated `taiki-e/install-action` step"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_ci_workflow(content: &str) -> Result<(), String> {
@@ -1437,8 +1908,13 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
         );
     }
 
-    // All three publish/release jobs must enforce exact push tag guard
-    for publish_job_name in ["github-release", "publish-pypi", "publish-crates-io"] {
+    // All four attest/publish/release jobs must enforce exact push tag guard
+    for publish_job_name in [
+        "attest-release",
+        "github-release",
+        "publish-pypi",
+        "publish-crates-io",
+    ] {
         let j = jobs
             .get(publish_job_name)
             .ok_or_else(|| format!("release.yml missing `{publish_job_name}` job"))?;
@@ -1469,14 +1945,133 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
         }
     }
 
-    // 2. github-release must gate on verify-release-gate, build-binaries, AND validate-pypi-dists
-    let gh_release = jobs
-        .get("github-release")
-        .ok_or_else(|| "release.yml missing `github-release` job".to_string())?;
+    // 1b. Every `taiki-e/install-action` step across all jobs must set `with.fallback: none`
+    //     (and `checksum: true` if present) without duplicate/non-block `with:` or `fallback:`
+    validate_install_action_steps(content)?;
+
+    // 2a. attest-release must hold attestation scopes only (no `contents: write`) in dedicated `github-release-attest` environment
+    let attest_release = jobs
+        .get("attest-release")
+        .ok_or_else(|| "release.yml missing `attest-release` job".to_string())?;
+    if attest_release.environment_name.as_deref() != Some("github-release-attest") {
+        return Err(format!(
+            "release.yml `attest-release` must target `environment: github-release-attest`, got {:?}",
+            attest_release.environment_name
+        ));
+    }
     for required_need in [
         "verify-release-gate",
         "build-binaries",
         "validate-pypi-dists",
+    ] {
+        if !attest_release.needs.iter().any(|n| n == required_need) {
+            return Err(format!(
+                "release.yml `attest-release.needs` missing `{required_need}` (found {:?})",
+                attest_release.needs
+            ));
+        }
+    }
+    if attest_release.permissions.len() != 3
+        || attest_release
+            .permissions
+            .get("contents")
+            .map(String::as_str)
+            != Some("read")
+        || attest_release
+            .permissions
+            .get("id-token")
+            .map(String::as_str)
+            != Some("write")
+        || attest_release
+            .permissions
+            .get("attestations")
+            .map(String::as_str)
+            != Some("write")
+    {
+        return Err(format!(
+            "release.yml `attest-release.permissions` must be strictly `contents: read`, `id-token: write`, `attestations: write`, got {:?}",
+            attest_release.permissions
+        ));
+    }
+    if attest_release
+        .outputs
+        .get("sha256sums_digest")
+        .map(String::as_str)
+        != Some("${{ steps.checksums.outputs.sha256sums_digest }}")
+    {
+        return Err(format!(
+            "release.yml `attest-release.outputs.sha256sums_digest` must equal `${{{{ steps.checksums.outputs.sha256sums_digest }}}}`, got {:?}",
+            attest_release.outputs.get("sha256sums_digest")
+        ));
+    }
+    if !coe_disabled(attest_release.continue_on_error.as_deref()) {
+        return Err(format!(
+            "release.yml `attest-release` must not set `continue-on-error: {:?}`",
+            attest_release.continue_on_error
+        ));
+    }
+    let attest_checksum_idx = attest_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.if_cond.is_none()
+                && coe_disabled(step.continue_on_error.as_deref())
+                && step.id.as_deref() == Some("checksums")
+                && active_run_lines(&step.run_body).any(|l| l.contains("LC_ALL=C"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sum -c"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("^[0-9a-f]{64}$"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sums_digest="))
+                && active_run_lines(&step.run_body).any(|l| l.contains("GITHUB_OUTPUT"))
+        })
+        .ok_or_else(|| {
+            "release.yml `attest-release` must contain an unconditional non-continue-on-error `id: checksums` step computing and validating `sha256sums_digest` under `LC_ALL=C` into `GITHUB_OUTPUT`"
+                .to_string()
+        })?;
+    let attest_action_idx = attest_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .map(|u| u.contains("attest-build-provenance@"))
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            "release.yml `attest-release` must invoke `actions/attest-build-provenance`".to_string()
+        })?;
+    if attest_checksum_idx >= attest_action_idx {
+        return Err(
+            "release.yml `attest-release` `id: checksums` step must precede `actions/attest-build-provenance`"
+                .to_string(),
+        );
+    }
+    if attest_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("softprops/action-gh-release"))
+    {
+        return Err(
+            "release.yml `attest-release` must NOT invoke `softprops/action-gh-release`"
+                .to_string(),
+        );
+    }
+
+    // 2b. github-release must gate on verify-release-gate, build-binaries, validate-pypi-dists, AND attest-release
+    //     with strictly `contents: write` in `github-release` environment and digest verification
+    let gh_release = jobs
+        .get("github-release")
+        .ok_or_else(|| "release.yml missing `github-release` job".to_string())?;
+    if gh_release.environment_name.as_deref() != Some("github-release") {
+        return Err(format!(
+            "release.yml `github-release` must target `environment: github-release`, got {:?}",
+            gh_release.environment_name
+        ));
+    }
+    for required_need in [
+        "verify-release-gate",
+        "build-binaries",
+        "validate-pypi-dists",
+        "attest-release",
     ] {
         if !gh_release.needs.iter().any(|n| n == required_need) {
             return Err(format!(
@@ -1484,6 +2079,100 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
                 gh_release.needs
             ));
         }
+    }
+    if gh_release.permissions.contains_key("id-token")
+        || gh_release.permissions.contains_key("attestations")
+    {
+        return Err(format!(
+            "release.yml `github-release` must NOT grant `id-token` or `attestations`, got {:?}",
+            gh_release.permissions
+        ));
+    }
+    if gh_release.permissions.len() != 1
+        || gh_release.permissions.get("contents").map(String::as_str) != Some("write")
+    {
+        return Err(format!(
+            "release.yml `github-release.permissions` must be strictly `contents: write`, got {:?}",
+            gh_release.permissions
+        ));
+    }
+    if !coe_disabled(gh_release.continue_on_error.as_deref()) {
+        return Err(format!(
+            "release.yml `github-release` must not set `continue-on-error: {:?}`",
+            gh_release.continue_on_error
+        ));
+    }
+    let gh_verify_idx = gh_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.if_cond.is_none()
+                && coe_disabled(step.continue_on_error.as_deref())
+                && step.env.get("EXPECTED_SUMS_DIGEST").map(String::as_str)
+                    == Some("${{ needs.attest-release.outputs.sha256sums_digest }}")
+                && active_run_lines(&step.run_body).any(|l| l.contains("LC_ALL=C"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("sha256sum -c"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("EXPECTED_SUMS_DIGEST"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("^[0-9a-f]{64}$"))
+                && active_run_lines(&step.run_body).any(|l| l.contains("actual_digest"))
+                && active_run_lines(&step.run_body).any(|l| {
+                    l.contains("!=")
+                        && l.contains("actual_digest")
+                        && l.contains("EXPECTED_SUMS_DIGEST")
+                })
+        })
+        .ok_or_else(|| {
+            "release.yml `github-release` must contain an unconditional non-continue-on-error step binding `EXPECTED_SUMS_DIGEST` from `needs.attest-release.outputs.sha256sums_digest` and verifying `LC_ALL=C`, `sha256sum -c`, `^[0-9a-f]{64}$`, and `actual_digest != EXPECTED_SUMS_DIGEST`"
+                .to_string()
+        })?;
+    let gh_publish_idx = gh_release
+        .steps
+        .iter()
+        .position(|step| {
+            step.uses
+                .as_deref()
+                .map(|u| u.contains("action-gh-release@"))
+                .unwrap_or(false)
+        })
+        .ok_or_else(|| {
+            "release.yml `github-release` must invoke `softprops/action-gh-release`".to_string()
+        })?;
+    if gh_verify_idx >= gh_publish_idx {
+        return Err(
+            "release.yml `github-release` `EXPECTED_SUMS_DIGEST` verify step must precede `softprops/action-gh-release`"
+                .to_string(),
+        );
+    }
+    if gh_release
+        .raw_lines
+        .iter()
+        .any(|l| l.contains("actions/attest-build-provenance"))
+    {
+        return Err(
+            "release.yml `github-release` must NOT invoke `actions/attest-build-provenance`"
+                .to_string(),
+        );
+    }
+
+    // 2c. build-binaries must package LICENSE-MIT and LICENSE-APACHE in both 7z and tar archives
+    let build_binaries = jobs
+        .get("build-binaries")
+        .ok_or_else(|| "release.yml missing `build-binaries` job".to_string())?;
+    let has_license_packaging = build_binaries.steps.iter().any(|step| {
+        step.if_cond.is_none()
+            && coe_disabled(step.continue_on_error.as_deref())
+            && active_run_lines(&step.run_body).any(|l| {
+                l.contains("7z") && l.contains("LICENSE-MIT") && l.contains("LICENSE-APACHE")
+            })
+            && active_run_lines(&step.run_body).any(|l| {
+                l.contains("tar") && l.contains("LICENSE-MIT") && l.contains("LICENSE-APACHE")
+            })
+    });
+    if !has_license_packaging {
+        return Err(
+            "release.yml `build-binaries` must unconditionally package `LICENSE-MIT` and `LICENSE-APACHE` in both `7z` and `tar` archives"
+                .to_string(),
+        );
     }
 
     // 3. publish-crates-io restricted to environment: crates-io + CARGO_REGISTRY_TOKEN + contents: read ONLY (no id-token: write)
@@ -1603,6 +2292,20 @@ fn validate_release_workflow(content: &str) -> Result<(), String> {
                 "release.yml `publish-pypi.needs` missing `{required_need}`"
             ));
         }
+    }
+
+    // All four release/attest/publish environments must be pairwise distinct
+    let release_envs = [
+        attest_release.environment_name.as_deref().unwrap_or(""),
+        gh_release.environment_name.as_deref().unwrap_or(""),
+        pypi.environment_name.as_deref().unwrap_or(""),
+        crates_io.environment_name.as_deref().unwrap_or(""),
+    ];
+    let distinct_envs: BTreeSet<&str> = release_envs.iter().copied().collect();
+    if distinct_envs.len() != 4 {
+        return Err(format!(
+            "release.yml release/attest/publish environments must be pairwise distinct, got {release_envs:?}"
+        ));
     }
 
     // 5. build-wheels must run ARM64 Linux targets on native `ubuntu-24.04-arm`
@@ -3143,7 +3846,7 @@ jobs:
             .unwrap_err()
             .contains("concurrency.group"));
 
-        // Regression: removing tag push guard on github-release
+        // Regression: removing tag push guard on attest-release
         let missing_tag_guard = release_yml.replacen(
             "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
             "if: startsWith(github.ref, 'refs/tags/v')",
@@ -3151,7 +3854,7 @@ jobs:
         );
         assert!(validate_release_workflow(&missing_tag_guard)
             .unwrap_err()
-            .contains("github-release.if"));
+            .contains("attest-release.if"));
 
         // Regression: removing cargo test --locked --all-targets from verify-release-gate
         let missing_test_gate = release_yml.replace(
@@ -3185,7 +3888,7 @@ jobs:
             .unwrap_err()
             .contains("yanked"));
 
-        // Regression: dropping validate-pypi-dists from github-release needs
+        // Regression: dropping validate-pypi-dists from attest-release needs
         let missing_pypi_gate = release_yml.replace(
             "needs: [verify-release-gate, build-binaries, validate-pypi-dists]",
             "needs: [verify-release-gate, build-binaries]",
@@ -3193,6 +3896,254 @@ jobs:
         assert!(validate_release_workflow(&missing_pypi_gate)
             .unwrap_err()
             .contains("validate-pypi-dists"));
+
+        // Regression: (a) adding id-token: write to github-release
+        let gh_release_id_token = release_yml
+            .replace(
+                "    permissions:\n      contents: write\n    steps:",
+                "    permissions:\n      contents: write\n      id-token: write\n    steps:",
+            )
+            .replace(
+                "    permissions:\r\n      contents: write\r\n    steps:",
+                "    permissions:\r\n      contents: write\r\n      id-token: write\r\n    steps:",
+            );
+        assert!(validate_release_workflow(&gh_release_id_token)
+            .unwrap_err()
+            .contains("id-token"));
+
+        // Regression: (b) removing attest-release from github-release needs
+        let missing_attest_need = release_yml.replace(
+            "needs: [verify-release-gate, build-binaries, validate-pypi-dists, attest-release]",
+            "needs: [verify-release-gate, build-binaries, validate-pypi-dists]",
+        );
+        assert!(validate_release_workflow(&missing_attest_need)
+            .unwrap_err()
+            .contains("attest-release"));
+
+        // Regression: (c) removing environment: from attest-release or github-release, or sharing env
+        let attest_no_env = release_yml
+            .replace(
+                "    environment:\n      name: github-release-attest\n    permissions:\n      contents: read",
+                "    permissions:\n      contents: read",
+            )
+            .replace(
+                "    environment:\r\n      name: github-release-attest\r\n    permissions:\r\n      contents: read",
+                "    permissions:\r\n      contents: read",
+            );
+        assert!(validate_release_workflow(&attest_no_env)
+            .unwrap_err()
+            .contains("`attest-release` must target `environment: github-release-attest`"));
+        let shared_attest_env =
+            release_yml.replace("name: github-release-attest", "name: github-release");
+        assert!(validate_release_workflow(&shared_attest_env)
+            .unwrap_err()
+            .contains("github-release-attest"));
+        let gh_release_no_env = release_yml
+            .replace(
+                "    environment:\n      name: github-release\n      url: https://github.com/Xpt0xZv/svol/releases\n",
+                "",
+            )
+            .replace(
+                "    environment:\r\n      name: github-release\r\n      url: https://github.com/Xpt0xZv/svol/releases\r\n",
+                "",
+            );
+        assert!(validate_release_workflow(&gh_release_no_env)
+            .unwrap_err()
+            .contains("`github-release` must target `environment: github-release`"));
+
+        // Regression: (d) removing fallback: none or hardening violations on taiki-e/install-action
+        let missing_fallback_none = release_yml
+            .replace("          fallback: none\n", "")
+            .replace("          fallback: none\r\n", "");
+        assert!(validate_release_workflow(&missing_fallback_none)
+            .unwrap_err()
+            .contains("fallback: none"));
+
+        let second_install_no_fallback = format!(
+            "{release_yml}\n      - name: Extra install\n        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c\n        with:\n          tool: ripgrep\n"
+        );
+        assert!(validate_release_workflow(&second_install_no_fallback)
+            .unwrap_err()
+            .contains("fallback: none"));
+
+        let dash_install_no_fallback = format!(
+            "{release_yml}\n      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c\n        with:\n          tool: ripgrep\n"
+        );
+        assert!(validate_release_workflow(&dash_install_no_fallback)
+            .unwrap_err()
+            .contains("fallback: none"));
+
+        let env_fallback_spoof = release_yml
+            .replace(
+                "        with:\n          tool: cargo-zigbuild\n          fallback: none",
+                "        env:\n          fallback: none\n        with:\n          tool: cargo-zigbuild",
+            )
+            .replace(
+                "        with:\r\n          tool: cargo-zigbuild\r\n          fallback: none",
+                "        env:\r\n          fallback: none\r\n        with:\r\n          tool: cargo-zigbuild",
+            );
+        assert!(validate_release_workflow(&env_fallback_spoof)
+            .unwrap_err()
+            .contains("fallback: none"));
+
+        let checksum_false =
+            release_yml.replace("          checksum: true", "          checksum: false");
+        assert!(validate_release_workflow(&checksum_false)
+            .unwrap_err()
+            .contains("checksum"));
+
+        // F-369f88b6: dropping checksum: true from taiki-e/install-action must fail
+        let missing_checksum_true = release_yml
+            .replace("          checksum: true\n", "")
+            .replace("          checksum: true\r\n", "");
+        assert!(validate_release_workflow(&missing_checksum_true)
+            .unwrap_err()
+            .contains("checksum: true"));
+
+        let dup_fallback = release_yml.replace(
+            "          fallback: none",
+            "          fallback: none\n          fallback: cargo-binstall",
+        );
+        assert!(validate_release_workflow(&dup_fallback)
+            .unwrap_err()
+            .contains("duplicate `fallback:`"));
+
+        let flow_install_with = release_yml
+            .replace(
+                "        with:\n          tool: cargo-zigbuild\n          fallback: none\n          checksum: true",
+                "        with: { tool: cargo-zigbuild, fallback: none, checksum: true }",
+            )
+            .replace(
+                "        with:\r\n          tool: cargo-zigbuild\r\n          fallback: none\r\n          checksum: true",
+                "        with: { tool: cargo-zigbuild, fallback: none, checksum: true }",
+            );
+        assert!(validate_release_workflow(&flow_install_with)
+            .unwrap_err()
+            .contains("non-block `with:`"));
+
+        // F-1f333f0e: 6-space-indented job props with unhardened step, and unclosed `"none`
+        let six_space_unhardened = format!(
+            "{release_yml}\n  extra-job:\n      runs-on: ubuntu-latest\n      steps:\n        - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c\n          with:\n            tool: ripgrep\n"
+        );
+        assert!(validate_release_workflow(&six_space_unhardened)
+            .unwrap_err()
+            .contains("fallback: none"));
+        let unclosed_fallback_quote = release_yml.replace("fallback: none", "fallback: \"none");
+        assert!(validate_release_workflow(&unclosed_fallback_quote)
+            .unwrap_err()
+            .contains("unclosed quoted"));
+
+        // F-545133de: flow-style sequence item `- { uses: taiki-e/install-action@..., with: { checksum: false } }`
+        let flow_install_seq_item = format!(
+            "{release_yml}\n      - {{ uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c, with: {{ checksum: false }} }}\n"
+        );
+        assert!(
+            validate_workflow_common("release.yml", &flow_install_seq_item)
+                .unwrap_err()
+                .contains("flow-style sequence item")
+        );
+        assert!(validate_install_action_steps(&flow_install_seq_item)
+            .unwrap_err()
+            .contains("flow-style sequence item"));
+
+        // Regression: (e) missing outputs.sha256sums_digest or weakened digest verification
+        let missing_attest_output = release_yml
+            .replace(
+                "    outputs:\n      sha256sums_digest: ${{ steps.checksums.outputs.sha256sums_digest }}\n",
+                "",
+            )
+            .replace(
+                "    outputs:\r\n      sha256sums_digest: ${{ steps.checksums.outputs.sha256sums_digest }}\r\n",
+                "",
+            );
+        assert!(validate_release_workflow(&missing_attest_output)
+            .unwrap_err()
+            .contains("sha256sums_digest"));
+
+        let dropped_gh_regex = release_yml.replace(
+            "if [[ ! \"${EXPECTED_SUMS_DIGEST}\" =~ ^[0-9a-f]{64}$ ]]",
+            "if [[ -z \"${EXPECTED_SUMS_DIGEST}\" ]]",
+        );
+        assert!(validate_release_workflow(&dropped_gh_regex)
+            .unwrap_err()
+            .contains("^[0-9a-f]{64}$"));
+
+        let dropped_gh_cmp = release_yml.replace(
+            "if [[ \"${actual_digest}\" != \"${EXPECTED_SUMS_DIGEST}\" ]]",
+            "if [[ -z \"${actual_digest}\" ]]",
+        );
+        assert!(validate_release_workflow(&dropped_gh_cmp)
+            .unwrap_err()
+            .contains("actual_digest != EXPECTED_SUMS_DIGEST"));
+
+        // F-2aa5250b / F-f15b51be: swapped step order, continue-on-error: true, and commented-out `!=`
+        let attest_step_marker = "      - name: Attest SLSA Build Provenance\n";
+        let attest_step_marker_crlf = "      - name: Attest SLSA Build Provenance\r\n";
+        let swapped_attest = if let Some((head, rest)) = release_yml.split_once(attest_step_marker)
+        {
+            let gen_marker = "      - name: Generate SHA256SUMS\n";
+            let (before_gen, from_gen) = head.split_once(gen_marker).unwrap();
+            let gh_marker = "\n  github-release:\n";
+            let (attest_step, after_attest) = rest.split_once(gh_marker).unwrap();
+            format!(
+                "{before_gen}{attest_step_marker}{attest_step}\n{gen_marker}{from_gen}{gh_marker}{after_attest}"
+            )
+        } else {
+            let (head, rest) = release_yml.split_once(attest_step_marker_crlf).unwrap();
+            let gen_marker = "      - name: Generate SHA256SUMS\r\n";
+            let (before_gen, from_gen) = head.split_once(gen_marker).unwrap();
+            let gh_marker = "\r\n  github-release:\r\n";
+            let (attest_step, after_attest) = rest.split_once(gh_marker).unwrap();
+            format!(
+                "{before_gen}{attest_step_marker_crlf}{attest_step}\r\n{gen_marker}{from_gen}{gh_marker}{after_attest}"
+            )
+        };
+        assert!(validate_release_workflow(&swapped_attest)
+            .unwrap_err()
+            .contains("must precede `actions/attest-build-provenance`"));
+
+        let coe_true_step = release_yml
+            .replace(
+                "      - name: Generate SHA256SUMS\n        id: checksums",
+                "      - name: Generate SHA256SUMS\n        continue-on-error: true\n        id: checksums",
+            )
+            .replace(
+                "      - name: Generate SHA256SUMS\r\n        id: checksums",
+                "      - name: Generate SHA256SUMS\r\n        continue-on-error: true\r\n        id: checksums",
+            );
+        assert!(validate_release_workflow(&coe_true_step)
+            .unwrap_err()
+            .contains("non-continue-on-error"));
+
+        let coe_true_job = release_yml
+            .replace(
+                "  github-release:\n    name: Publish GitHub Release",
+                "  github-release:\n    name: Publish GitHub Release\n    continue-on-error: true",
+            )
+            .replace(
+                "  github-release:\r\n    name: Publish GitHub Release",
+                "  github-release:\r\n    name: Publish GitHub Release\r\n    continue-on-error: true",
+            );
+        assert!(validate_release_workflow(&coe_true_job)
+            .unwrap_err()
+            .contains("continue-on-error"));
+
+        let commented_gh_cmp = release_yml.replace(
+            "if [[ \"${actual_digest}\" != \"${EXPECTED_SUMS_DIGEST}\" ]]; then",
+            "# if [[ \"${actual_digest}\" != \"${EXPECTED_SUMS_DIGEST}\" ]]; then",
+        );
+        assert!(validate_release_workflow(&commented_gh_cmp)
+            .unwrap_err()
+            .contains("actual_digest != EXPECTED_SUMS_DIGEST"));
+
+        // F-e064ecf7: dropping LICENSE-APACHE from 7z archive packaging line must fail
+        let missing_zip_apache = release_yml.replace(
+            "7z a -tzip \"../dist/${pkg_name}.zip\" svol.exe README.md LICENSE-MIT LICENSE-APACHE",
+            "7z a -tzip \"../dist/${pkg_name}.zip\" svol.exe README.md LICENSE-MIT",
+        );
+        assert!(validate_release_workflow(&missing_zip_apache)
+            .unwrap_err()
+            .contains("LICENSE-APACHE"));
 
         // Regression: adding id-token: write to publish-crates-io
         let crates_io_id_token = release_yml.replace(
