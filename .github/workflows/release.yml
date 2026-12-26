@@ -440,7 +440,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: github-release
+      name: github-release-attest
     permissions:
       contents: read
       id-token: write
