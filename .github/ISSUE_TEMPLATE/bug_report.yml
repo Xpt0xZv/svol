@@ -37,7 +37,7 @@ body:
     attributes:
       label: svol Version
       description: Output of `svol --version` or commit SHA.
-      placeholder: "svol 0.1.0"
+      placeholder: "svol 0.1.1"
     validations:
       required: true
 
